@@ -203,8 +203,11 @@ def _generate_drawing(app, part, template, staging, model, *, writable_flat_sour
     from .annotation_layout import (
         arrange_dimensions, omit_repeated_section_scales, set_black_dimension_color, symmetry_axes, view_strokes,
     )
+    from .chamfer_annotations import add_chamfer_callouts
     from .drawing_dimensions import add_dimensions, prune_duplicate_bore_diameters, prune_model_dimensions
-    from .drawing_views import add_view_centerlines, create_flat_pattern, create_views, drawing_views, sheet_frame
+    from .drawing_views import (
+        add_view_centerlines, create_flat_pattern, create_views, drawing_views, fit_drawing_views, sheet_frame,
+    )
     from .hole_annotations import add_hole_center_marks, add_hole_quantities
     from .sheet_layout import (
         A5, Layout, PAPERS, Paper, choose_layout, configure_sheet, installed_formats,
@@ -237,8 +240,6 @@ def _generate_drawing(app, part, template, staging, model, *, writable_flat_sour
                 configure_sheet(drawing, layout, formats[layout.paper], frame.first_angle,
                                 resize_a4=resize_a4)
                 frame = sheet_frame(drawing)
-                scale_text = f"{layout.scale:g}:1" if layout.scale >= 1 else f"1:{1/layout.scale:g}"
-                print(f"    Лист {layout.paper.name}, масштаб {scale_text}", flush=True)
             else:
                 paper = Paper("Шаблон", frame.width, frame.height, 12)
                 layout = choose_layout(model, frame.first_angle, include_flat, papers=(paper,))
@@ -255,9 +256,6 @@ def _generate_drawing(app, part, template, staging, model, *, writable_flat_sour
             views = create_views(drawing, part, model, frame, layout)
         except (AttributeError, RuntimeError, com_error) as exc:
             raise NativeDraftError(str(exc)) from exc
-        if layout is not None:
-            synchronize_sheet_scale(drawing, layout.scale)
-            omit_repeated_section_scales(drawing)
         try:
             get_value(drawing, "InsertModelAnnotations3", SW_IMPORT_FROM_ENTIRE_MODEL,
                       SW_DIMENSIONS_MARKED_FOR_DRAWING, True, False, False, False)
@@ -269,24 +267,36 @@ def _generate_drawing(app, part, template, staging, model, *, writable_flat_sour
             # dimensions. Its envelope is dimensioned separately below.
             flat_name, flat_model = create_flat_pattern(drawing, part, layout, writable_flat_source)
             views.append(flat_name)
+        if layout is not None:
+            layout = fit_drawing_views(drawing, layout, model, fixed=fixed)
+            synchronize_sheet_scale(drawing, layout.scale)
+            omit_repeated_section_scales(drawing)
+            scale_text = f"{layout.scale:g}:1" if layout.scale >= 1 else f"1:{1/layout.scale:g}"
+            print(f"    Лист {layout.paper.name}, масштаб {scale_text}", flush=True)
         if views:
             print(f"    Видов — {len(views)}", flush=True)
         if model is not None:
             try:
                 skipped = prune_model_dimensions(drawing)
-                count, cut_diameters, section_axes, hole_views = add_dimensions(
+                count, cut_diameters, section_axes, hole_views, chamfer_views = add_dimensions(
                     drawing, model, frame, flat_model=flat_model)
                 visible, moved, hidden = arrange_dimensions(drawing, frame, model=model)
                 duplicates = prune_duplicate_bore_diameters(drawing, model, cut_diameters)
             except (AttributeError, RuntimeError, com_error) as exc:
                 raise NativeDraftError(str(exc)) from exc
             quantities = 0
+            chamfers = 0
+            try:
+                chamfers, redundant = add_chamfer_callouts(drawing, frame, model, chamfer_views)
+                duplicates += redundant
+            except (AttributeError, com_error) as exc:
+                print(f"[WARN] Не удалось объединить размеры фасок — {exc}", flush=True)
             try:
                 quantities, repeated = add_hole_quantities(drawing, frame, hole_views, cut_diameters)
                 duplicates += repeated
             except (AttributeError, com_error) as exc:
                 print(f"[WARN] Не удалось сгруппировать обозначения отверстий — {exc}", flush=True)
-            visible -= duplicates
+            visible += chamfers - duplicates
             skipped += duplicates
             print(f"    Размеров по геометрии — {count}, размеров скрыто — {skipped}",
                   flush=True)
@@ -294,6 +304,8 @@ def _generate_drawing(app, part, template, staging, model, *, writable_flat_sour
                   flush=True)
             if quantities:
                 print(f"    Групповых обозначений отверстий — {quantities}", flush=True)
+            if chamfers:
+                print(f"    Групповых обозначений фасок — {chamfers}", flush=True)
             try:
                 centered = sum(add_view_centerlines(drawing, view, axes) for view, axes in section_axes)
                 if centered:

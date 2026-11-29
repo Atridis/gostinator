@@ -5,6 +5,7 @@ import pytest
 
 from gostinator import drawing_dimensions
 from gostinator.annotation_layout import LinearSpan
+from gostinator.chamfer_annotations import chamfer_groups
 from gostinator.drawing_dimensions import (
     Anchor, Circle, Line, Task, _arc_vertex_shift, _blank_extent_tasks, _closed_inner_contours, _corner_cut_tasks,
     _cut_depth, _depth_extends_past_material, _drawing_vertex_shift, _folded_profile_shift, _geometry_key,
@@ -14,6 +15,7 @@ from gostinator.drawing_dimensions import (
     prune_duplicate_bore_diameters,
 )
 from gostinator.drawing_views import _flat_plane, project
+from gostinator.hole_annotations import _away_from_axes
 from gostinator.model_geometry import Bore, Model, Section, _read_cylinders, choose_section, needs_reverse, primary_axis
 
 
@@ -26,6 +28,23 @@ def test_section_follows_central_opening_when_stock_changes():
         section = choose_section(model, 2)
         assert section is not None and section.coordinate == 0.
         assert section.along == 0 and section.bores == holes
+
+
+def test_grouped_chamfers_count_exterior_corners_once_across_coincident_faces():
+    points = ((.008, 0.), (.062, 0.), (.070, .008), (.070, .042),
+              (.062, .050), (.008, .050), (0., .042), (0., .008))
+    edges = tuple(Line(object(), tuple(Anchor(None, (*p, z), (*p, z)) for p in (a, b)))
+                  for z in (0., .010) for a, b in zip(points, (*points[1:], points[0])))
+    groups = chamfer_groups(edges, (0., 0., .070, .050), 1.)
+    assert [len(group) for group in groups] == [4]
+    assert all(corner.size == pytest.approx(.008) for corner in groups[0])
+    assert not chamfer_groups(edges, (-.010, -.010, .080, .060), 1.)
+
+
+def test_diameter_line_must_diverge_visibly_from_both_axes():
+    assert _away_from_axes((0., 0.), (.02, .012))
+    assert not _away_from_axes((0., 0.), (.02, .001))
+    assert not _away_from_axes((0., 0.), (.001, .020))
 
 
 def test_same_length_at_a_different_station_is_not_an_imported_duplicate():

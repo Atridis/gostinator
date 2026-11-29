@@ -1,8 +1,9 @@
 """Create and place the necessary native orthographic and section views."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import combinations
 from math import dist, isfinite, pi
 
-from pythoncom import VT_DISPATCH, com_error
+from pythoncom import VT_ARRAY, VT_DISPATCH, VT_R8, com_error
 from win32com.client import VARIANT
 
 from .model_geometry import VIEWS, choose_section, read_model
@@ -177,7 +178,7 @@ def create_views(doc, part, model, frame, layout=None):
     for slot, position in zip(layout.slots[1:], layout.positions[1:]):
         if slot.role == "flat":
             continue
-        scale = layout.scale * slot.factor
+        scale = layout.scale_for(slot)
         if slot.role == "section":
             section = choose_section(model, primary.axis)
             try:
@@ -197,6 +198,85 @@ def create_views(doc, part, model, frame, layout=None):
     if not views:
         raise RuntimeError("После построения не найдено связанных видов")
     return [str(get_value(view, "GetName2")) for view in views]
+
+
+def _views_fit(boxes, area, gap):
+    return all(all(area[i] <= box[i] < box[i+2] <= area[i+2] for i in (0, 1))
+               for box in boxes) and all(
+        any(a[i+2]+gap <= b[i] or b[i+2]+gap <= a[i] for i in (0, 1))
+        for a, b in combinations(boxes, 2))
+
+
+def fit_drawing_views(doc, layout, model, *, fixed=False):
+    """Pack and verify the extents returned by the built native views."""
+    from .annotation_layout import geometry_outline, view_strokes
+    from .sheet_layout import fit_scale, pack, view_spacing
+
+    views = drawing_views(doc)
+    if len(views) != len(layout.slots):
+        raise RuntimeError("SolidWorks вернул неожиданный набор видов")
+
+    def measure(view):
+        outline = get_value(view, "GetOutline")[:4]
+        return geometry_outline(view_strokes(view, outline), outline), outline
+
+    def box(view):
+        return measure(view)[0]
+
+    measurements = [measure(view) for view in views]
+    boxes = [bounds for bounds, _ in measurements]
+    area = layout.paper.drawable
+    # Leave a minimum corridor for arrows and centre lines in existing layouts.
+    clearance = .006
+    if not fixed and _views_fit(boxes, area, clearance):
+        return layout
+    extents = []
+    for view, bounds in zip(views, boxes):
+        nominal = get_value(view, "ScaleDecimal")
+        extents.append(tuple((bounds[i+2]-bounds[i])/nominal for i in (0, 1)))
+    # Dimension offsets are measured from SolidWorks' view boundary,
+    # which extends beyond the visible part. Leave the dimension lane
+    # clear beyond that boundary, even at the largest usable scale.
+    outline_margin = tuple(max(max(0., bounds[i]-outline[i], outline[i+2]-bounds[i+2])
+                               for bounds, outline in measurements) for i in (0, 1))
+    gap = view_spacing(model)
+    scale = fit_scale(layout.paper, layout.slots, extents, gap,
+                      maximum=None if fixed else layout.scale, outline_margin=outline_margin)
+    if scale is None:
+        raise RuntimeError("Фактические контуры видов не помещаются на лист")
+    positions = pack(layout.paper, scale, layout.slots, extents, gap, outline_margin=outline_margin)
+    if positions is None:
+        raise RuntimeError("SolidWorks не удалось разнести виды на листе")
+    layout = replace(layout, scale=scale, positions=positions)
+
+    for view, slot in zip(views, layout.slots):
+        desired = layout.scale_for(slot)
+        if abs(get_value(view, "ScaleDecimal") - desired) > 1e-8:
+            view.UseSheetScale = False
+            view.ScaleDecimal = desired
+    get_value(doc, "EditRebuild3")
+
+    def move(view, target):
+        bounds = box(view)
+        position = get_value(view, "Position")
+        # For a section or flat pattern Position is the view origin. The
+        # visible contour can be offset from it by part of the model size.
+        delta = tuple(target[i]-(bounds[i]+bounds[i+2])/2 for i in (0, 1))
+        if max(map(abs, delta)) > .0001:
+            view.Position = VARIANT(VT_ARRAY | VT_R8, tuple(position[i]+delta[i] for i in (0, 1)))
+
+    for view, target in zip(views, positions):
+        move(view, target)
+    get_value(doc, "EditRebuild3")
+    if not _views_fit([box(view) for view in views], area, clearance):
+        for view, target in zip(views, positions):
+            if get_value(view, "Type") == 2:
+                get_value(view, "RemoveAlignment")
+                move(view, target)
+        get_value(doc, "EditRebuild3")
+        if not _views_fit([box(view) for view in views], area, clearance):
+            raise RuntimeError("Контуры видов пересекаются или выходят за поля листа")
+    return layout
 
 
 def _flat_plane(part, thickness):
@@ -289,7 +369,7 @@ def create_flat_pattern(doc, part, layout, writable_part):
         if get_value(view, "ReferencedConfiguration") != flat_name or not _flat_view_faces_blank(view, plane):
             raise RuntimeError("SolidWorks не построил вид нормалью к плоской заготовке")
     view.UseSheetScale = False
-    view.ScaleDecimal = layout.scale * slot.factor
+    view.ScaleDecimal = layout.scale_for(slot)
     view.ShowSheetMetalBendNotes = False
     get_value(doc, "EditRebuild3")
     if slot.turn:

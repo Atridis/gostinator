@@ -10,10 +10,10 @@ from gostinator.annotation_layout import (
     _fits_detail, _linear_span, _polyline_strokes, _radius_arc, _routes_fit, _span_overhang, _try_chain,
     candidates, crosses, dimension_lines, fits, format_zones, section_line_zones, text_extent, text_geometry,
 )
-from gostinator.drawing_views import Frame
+from gostinator.drawing_views import Frame, _views_fit
 from gostinator.title_block import _linked_notes, form_cells
 from gostinator.model_geometry import Bore, Model
-from gostinator.sheet_layout import A5, Layout, PAPERS, choose_layout, configure_sheet
+from gostinator.sheet_layout import A5, Layout, PAPERS, ViewSlot, choose_layout, configure_sheet, fit_scale, pack
 
 
 def test_prism_uses_two_projections_and_a4_before_larger_sheets():
@@ -25,6 +25,52 @@ def test_prism_uses_two_projections_and_a4_before_larger_sheets():
     manual = choose_layout(cube, True, False, papers=(A5,), fixed=True)
     assert manual.paper == A5 and manual.scale == .5
     assert len({slot.column for slot in manual.slots}) == 2
+
+
+def test_manual_scale_follows_geometry_and_has_no_fixed_maximum():
+    a2 = PAPERS[2]
+    slots = (ViewSlot(2, 1, 0, 1), ViewSlot(1, 1, 0, 0, "section"))
+    small = ((.012, .007), (.012, .008))
+    large = tuple(tuple(2*side for side in extents) for extents in small)
+    first = fit_scale(a2, slots, small, .024)
+    second = fit_scale(a2, slots, large, .024)
+    assert first > 4
+    assert second == pytest.approx(first/2, rel=.04)
+    assert pack(a2, first, slots, small, .024) is not None
+
+
+@pytest.mark.parametrize(("limit", "scale"), ((1.7, 1.5), (7.9, 7.5), (1/1.6, .5), (1/1.49, 1/1.5)))
+def test_manual_scale_rounds_in_half_steps_and_still_fits(limit, scale):
+    paper = PAPERS[2]
+    slots = (ViewSlot(2, 1, 0, 0),)
+    height = (paper.drawable[3]-paper.drawable[1]-.028)/limit
+    assert fit_scale(paper, slots, ((.001, height),), .024) == pytest.approx(scale)
+
+
+def test_separate_flat_scale_uses_the_same_step():
+    slot = ViewSlot(2, 1, 0, 0, "flat", factor=.5)
+    layout = Layout(PAPERS[2], 3.5, (), (slot,))
+    assert layout.scale_for(slot) == 1.5
+
+
+def test_scale_leaves_room_beyond_the_native_view_boundary():
+    paper = PAPERS[2]
+    slots = (ViewSlot(2, 1, 0, 0),)
+    geometry = ((.016, .026),)
+    assert fit_scale(paper, slots, geometry, .024) == 12.5
+    margin = (.0084, .0084)
+    scale = fit_scale(paper, slots, geometry, .024, outline_margin=margin)
+    assert scale == 11.5
+    assert pack(paper, 12.5, slots, geometry, .024, outline_margin=margin) is None
+
+
+def test_layout_checks_contours_instead_of_origin_separation():
+    area = PAPERS[2].drawable
+    main = (.20, .28, .40, .344)
+    offset_section = (.20, .219, .40, .307)
+    separated_section = (.20, .13, .40, .218)
+    assert not _views_fit((main, offset_section), area, .006)
+    assert _views_fit((main, separated_section), area, .006)
 
 
 def test_symmetry_requires_matching_visible_details():

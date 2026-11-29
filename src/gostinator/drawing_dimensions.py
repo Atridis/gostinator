@@ -1438,10 +1438,11 @@ def _discard(doc, view, display, annotation):
 
 
 def add_dimensions(doc, model, frame, *, flat_model=None):
+    from .chamfer_annotations import chamfer_groups
     from .hole_annotations import _thread_centers, projected_holes
 
     if model is None:
-        return 0, [], [], []
+        return 0, [], [], [], []
     views = [(view, bool(_optional(view, "IsFlatPatternView"))) for view in drawing_views(doc)]
     views.sort(key=lambda item: item[1])
     get_value(doc, "ViewZoomtofit2")
@@ -1456,6 +1457,7 @@ def add_dimensions(doc, model, frame, *, flat_model=None):
     cut_diameters = []
     section_axes = []
     hole_views = []
+    chamfer_views = []
     plans = []
     flange_profile = perpendicular_flange_profile(model)
     for (view, flat), box in zip(views, boxes):
@@ -1503,6 +1505,9 @@ def add_dimensions(doc, model, frame, *, flat_model=None):
                 shift = _drawing_vertex_shift(vertices, matrix, contour, position)
                 if shift is not None:
                     envelope_vertices, envelope_lines = _registered_vertices(vertices, lines, matrix, shift)
+                groups = chamfer_groups(envelope_lines, contour, matrix[12])
+                if groups:
+                    chamfer_views.append((view, matrix, contour, groups))
             tasks = list(_overall_tasks(envelope_vertices, matrix, contour=contour, lines=envelope_lines))
             silhouettes = tuple(_visible_silhouettes(view, matrix)) if section or (
                 contour is not None and len({task.direction for task in tasks}) < 2) else ()
@@ -1586,4 +1591,4 @@ def add_dimensions(doc, model, frame, *, flat_model=None):
                         created_profiles.add(profile)
                     text.append(position)
     get_value(doc, "ClearSelection2", True)
-    return added, cut_diameters, section_axes, hole_views
+    return added, cut_diameters, section_axes, hole_views, chamfer_views

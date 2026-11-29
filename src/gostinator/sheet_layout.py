@@ -1,6 +1,6 @@
 """Choose a native GOST sheet format, readable scale, and view positions."""
-from dataclasses import dataclass
-from fractions import Fraction
+from dataclasses import dataclass, replace
+from math import ceil, floor
 import os
 from pathlib import Path
 
@@ -35,6 +35,7 @@ A5 = Paper("A5", .210, .148, 12)  # swDwgPapersUserDefined
 SCALES = (1., .5, .4, .25, .2, .1, .05, .025)
 VIEW_AXES = ((2, 1), (0, 2), (0, 1))
 EDGE_LANE = .014
+SCALE_STEP = .5
 
 
 @dataclass(frozen=True)
@@ -42,7 +43,7 @@ class ViewSlot:
     axis: int
     sign: int
     column: int
-    row: int
+    row: int | None
     role: str = "ordinary"
     turn: bool = False
     factor: float = 1.
@@ -55,6 +56,9 @@ class Layout:
     scale: float
     positions: tuple[tuple[float, float], ...]
     slots: tuple[ViewSlot, ...]
+
+    def scale_for(self, slot):
+        return _stepped_scale(self.scale * slot.factor)
 
 
 def view_slots(model, first_angle, flat):
@@ -108,8 +112,8 @@ def view_slots(model, first_angle, flat):
             ViewSlot(other, -1 if other == 0 else 1, 0, 0))
 
 
-def _allocate(limit_low, limit_high, spans, gap):
-    available = limit_high - limit_low - 2 * EDGE_LANE
+def _allocate(limit_low, limit_high, spans, gap, lane):
+    available = limit_high - limit_low - 2*lane
     total = sum(spans) + gap * (len(spans) - 1)
     if total > available + 1e-9:
         return None
@@ -126,19 +130,64 @@ def _allocate(limit_low, limit_high, spans, gap):
     return offsets
 
 
-def pack(paper, scale, slots, extents, gap):
+def _grid(slots, extents, *, sheet_scale=None):
     widths = [0.] * (max(slot.column for slot in slots) + 1)
-    heights = [0.] * (max(slot.row for slot in slots) + 1)
+    heights = [0.] * (max(slot.row for slot in slots if slot.row is not None) + 1)
+    side_height = 0.
     for slot, (w, h) in zip(slots, extents):
-        widths[slot.column] = max(widths[slot.column], scale * slot.factor * w)
-        heights[slot.row] = max(heights[slot.row], scale * slot.factor * h)
+        scale = slot.factor if sheet_scale is None else _stepped_scale(sheet_scale*slot.factor)
+        widths[slot.column] = max(widths[slot.column], scale * w)
+        height = scale * h
+        if slot.row is not None:
+            heights[slot.row] = max(heights[slot.row], height)
+        else:
+            side_height = max(side_height, height)
+    return widths, heights, side_height
+
+
+def pack(paper, scale, slots, extents, gap, *, outline_margin=(0., 0.)):
     left, bottom, right, top = paper.drawable
-    xs = _allocate(left, right, widths, gap)
-    ys = _allocate(bottom, top, heights, gap)
+    lane_x, lane_y = (EDGE_LANE + extra for extra in outline_margin)
+    widths, heights, side_height = _grid(slots, extents, sheet_scale=scale)
+    if side_height > top - bottom - 2*lane_y + 1e-9:
+        return None
+    xs = _allocate(left, right, widths, gap, lane_x)
+    ys = _allocate(bottom, top, heights, gap, lane_y)
     if xs is not None and ys is not None:
-        return tuple((right - EDGE_LANE - w*scale*s.factor/2 if s.align_right else xs[s.column],
-                      ys[s.row]) for s, (w, _) in zip(slots, extents))
+        return tuple((right - lane_x - w*_stepped_scale(scale*s.factor)/2 if s.align_right else xs[s.column],
+                      (bottom + top)/2 if s.row is None else ys[s.row])
+                     for s, (w, _) in zip(slots, extents))
     return None
+
+
+def view_spacing(model):
+    return .024 + min(.025, len(model.bores) * .00055)
+
+
+def _stepped_scale(limit):
+    # Increment the numerator for enlargement and the denominator for
+    # reduction. Round in the direction that still fits the sheet.
+    if limit >= 1.:
+        return floor(limit/SCALE_STEP + 1e-9)*SCALE_STEP
+    return 1./(ceil(1./(limit*SCALE_STEP) - 1e-9)*SCALE_STEP)
+
+
+def fit_scale(paper, slots, extents, gap, *, maximum=None, outline_margin=(0., 0.)):
+    """Fit the projections into the sheet while preserving their proportions."""
+    left, bottom, right, top = paper.drawable
+    widths, heights, side_height = _grid(slots, extents)
+    width = right-left-2*(EDGE_LANE + outline_margin[0])
+    height = top-bottom-2*(EDGE_LANE + outline_margin[1])
+    limits = [(width-gap*(len(widths)-1))/sum(widths),
+              (height-gap*(len(heights)-1))/sum(heights)]
+    if side_height:
+        limits.append(height/side_height)
+    limit = min(limits)
+    if limit <= 0:
+        return None
+    if maximum is not None and maximum <= limit:
+        return maximum
+    return _stepped_scale(limit)
 
 
 def choose_layout(model, first_angle, flat, *, papers=PAPERS, fixed=False):
@@ -159,19 +208,25 @@ def choose_layout(model, first_angle, flat, *, papers=PAPERS, fixed=False):
             extents[-1] = (model.spans[profile], sum(model.spans[axis] for axis in VIEW_AXES[profile]))
         else:
             extents[-1] = (extents[-1][0] * 1.15, extents[-1][1] * 1.15)
-    gap = .024 + min(.025, len(model.bores) * .00055)
+    gap = view_spacing(model)
     choices = [(paper, scale) for paper in papers
-               for scale in ((4., 2., 1.) if fixed or paper.name == "A4" else (1.,))]
+               for scale in ((4., 2., 1.) if paper.name == "A4" else (1.,))]
     # A simple part can still be read comfortably at 1:2. Keep the
     # smaller format when the two projections and their labels fit.
     simple = model.prism_axes and len(slots) == 2 and all(slot.role == "ordinary" for slot in slots)
-    if simple:
+    if simple and not fixed:
         a4 = next((paper for paper in papers if paper.name == "A4"), None)
         if a4 is not None:
             choices.insert(3, (a4, .5))
     choices.extend((paper, scale) for scale in SCALES[1:] for paper in papers)
-    for paper, scale in choices:
+
+    def arrangements(paper):
         candidates = [(slots, extents)]
+        if fixed and flat and paper.width > paper.height:
+            folded = slots[:-1]
+            side_blank = replace(slots[-1], column=max(slot.column for slot in folded)+1,
+                                 row=None, align_right=False)
+            candidates.append(((*folded, side_blank), extents))
         if simple and paper.width > paper.height:
             main = slots[0].axis
             side, vertical = VIEW_AXES[main]
@@ -179,10 +234,22 @@ def choose_layout(model, first_angle, flat, *, papers=PAPERS, fixed=False):
             beside = (ViewSlot(main, 1, column, 0),
                       ViewSlot(side, 1, 1-column, 0, turn=VIEW_AXES[side][1] != vertical))
             candidates.insert(0, (beside, projected_extents(beside)))
-        for candidate, dimensions in candidates:
-            positions = pack(paper, scale, candidate, dimensions, gap)
-            if positions is not None:
-                return Layout(paper, scale, positions, candidate)
+        return candidates
+
+    if fixed:
+        paper, = papers
+        candidates = [(scale, candidate, dimensions)
+                      for candidate, dimensions in arrangements(paper)
+                      if (scale := fit_scale(paper, candidate, dimensions, gap)) is not None]
+        if candidates:
+            scale, candidate, dimensions = max(candidates, key=lambda row: row[0])
+            return Layout(paper, scale, pack(paper, scale, candidate, dimensions, gap), candidate)
+    else:
+        for paper, scale in choices:
+            for candidate, dimensions in arrangements(paper):
+                positions = pack(paper, scale, candidate, dimensions, gap)
+                if positions is not None:
+                    return Layout(paper, scale, positions, candidate)
     raise RuntimeError("Модель и размерные поля не помещаются на доступные листы")
 
 
@@ -226,8 +293,7 @@ def installed_formats(app):
 
 
 def _ratio(scale):
-    ratio = Fraction(scale).limit_denominator(1000)
-    return float(ratio.numerator), float(ratio.denominator)
+    return (scale, 1.) if scale >= 1. else (1., 1./scale)
 
 
 def _fit_a4_format_to_a5(doc, sheet):

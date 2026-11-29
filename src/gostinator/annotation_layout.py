@@ -1088,7 +1088,7 @@ class DimensionTextLayout:
         return False
 
     def free_diameter_routes(self, view, original, anchors, label_size, centerlines, *,
-                             used_centers=(), allow_outline_exit=False, refine=False):
+                             used_centers=(), allow_outline_exit=False, refine=False, prefer_outside=False):
         """Suggest short routes, then check the geometry actually drawn by SolidWorks."""
         name = get_value(view, "GetName2")
         key = self._key(view, original) if original is not None else None
@@ -1120,6 +1120,8 @@ class DimensionTextLayout:
         for fine in ((False, True) if refine else (False,)):
             proposals = _leader_positions(anchors, *label_size, self.frame, own,
                                           foreign, boxes, obstacles, border=border, refine=fine)
+            if prefer_outside:
+                proposals.sort(key=lambda row: (not row[0], row[1]))
             if used_centers:
                 free = (route for route in proposals if route[4] not in used_centers)
                 used = (route for route in proposals if route[4] in used_centers)

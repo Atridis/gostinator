@@ -318,19 +318,34 @@ def _is_stepped(group, bore):
     return any(abs(part.radius-bore.radius) > TOLERANCE for part in group[0].bores)
 
 
-def _arrows_span_hole(annotation, center, radius):
+def _diameter_tips(annotation):
     data = _optional(annotation, "GetDisplayData")
     if _optional(data, "GetArrowHeadCount") != 2:
-        return False
+        return None
     tips = [_optional(data, "GetArrowHeadAtIndex2", index) for index in range(2)]
     if not all(tip and len(tip) >= 2 for tip in tips):
+        return None
+    return tuple(tip[:2] for tip in tips)
+
+
+def _arrows_span_hole(annotation, center, radius, *, diagonal=False):
+    tips = _diameter_tips(annotation)
+    if not tips:
         return False
-    a, b = (tip[:2] for tip in tips)
+    a, b = tips
     midpoint = tuple((x+y)/2 for x, y in zip(a, b))
-    return dist(midpoint, center) <= .00015 and abs(dist(a, b)-2*radius) <= .00015
+    return (dist(midpoint, center) <= .00015 and abs(dist(a, b)-2*radius) <= .00015
+            and (not diagonal or _away_from_axes(a, b)))
 
 
-def _route_group_diameter(doc, layout, view, item, group, bore, matrix, holes, *, used_centers, thread=""):
+def _away_from_axes(a, b):
+    # A diameter line must visibly diverge from both centrelines.
+    length = dist(a, b)
+    return length > 0 and min(abs(x-y) for x, y in zip(a, b)) >= sin(tau/24)*length
+
+
+def _route_group_diameter(doc, layout, view, item, group, bore, matrix, holes, *,
+                          used_centers, thread="", diagonal=False):
     # All candidates belong to the very same verified hole family. Keep
     # the diameter associative by selecting a visible edge of that bore.
     members = _covered_bores(group, bore)
@@ -353,13 +368,16 @@ def _route_group_diameter(doc, layout, view, item, group, bore, matrix, holes, *
     width, height = box[2]-box[0], box[3]-box[1]
     if angle is not None and abs(sin(angle)) > abs(cos(angle)):
         width, height = height, width
-    count_text = f"{len(group)} отв. "
+    count_text = f"{len(group)} отв. " if len(group) > 1 else ""
     label_size = width + len(count_text)*height*.55, height
     obstacles = _centerline_strokes(holes, scale)
     original = item.annotation if get_value(view, "GetName2") == get_value(item.view, "GetName2") else None
     for circle, position, center, radius, accept in layout.free_diameter_routes(
             view, original, anchors, label_size, obstacles, used_centers=used_centers,
-            allow_outline_exit=bool(thread) or _is_stepped(group, bore), refine=bool(thread)):
+            allow_outline_exit=bool(thread) or diagonal or _is_stepped(group, bore),
+            refine=bool(thread) or diagonal, prefer_outside=diagonal):
+        if diagonal and not _away_from_axes(position, center):
+            continue
         nominal = 2*(circle.radius if thread else bore.radius)
         annotation = _create(doc, view, Task((circle.anchor,), DIAMETER, nominal, 0), position, matrix)
         if annotation is None:
@@ -368,7 +386,7 @@ def _route_group_diameter(doc, layout, view, item, group, bore, matrix, holes, *
         retained = False
         try:
             display.DisplayAsLinear = False
-            get_value(display, "SetSecondArrow", False, bool(thread))
+            get_value(display, "SetSecondArrow", False, bool(thread) or diagonal)
             if thread:
                 # Keep the real opening as the attachment. Only the label is overridden.
                 get_value(display, "SetText", 0, count_text + thread)
@@ -384,9 +402,11 @@ def _route_group_diameter(doc, layout, view, item, group, bore, matrix, holes, *
                 if thread:
                     valid = text == count_text + thread and _arrows_span_hole(annotation, center, radius)
                 else:
-                    match = fullmatch(r"\d+\s+отв\.\s*(?:<MOD-DIAM>|[Ø⌀∅])\s*(\d+(?:[.,]\d+)?)", text)
+                    match = fullmatch(r"(?:\d+\s+отв\.\s*)?(?:<MOD-DIAM>|[Ø⌀∅])\s*(\d+(?:[.,]\d+)?)", text)
                     valid = (match and text.startswith(count_text.strip()) and
                              isclose(float(match[1].replace(",", "."))/1000, nominal, abs_tol=TOLERANCE))
+                    if valid and diagonal:
+                        valid = _arrows_span_hole(annotation, center, nominal*scale/2, diagonal=True)
                 if valid and accept(annotation, center, radius) and _hide(item.annotation):
                     layout.occupied.pop(layout._key(item.view, item.annotation), None)
                     layout.occupied[layout._key(view, annotation)] = box, dimension_lines(annotation)
@@ -583,7 +603,7 @@ def _hide_redundant_tap_drill_diameters(layout, hole_views, covered_tap_drills):
 
 def add_hole_quantities(doc, frame, hole_views, cut_diameters):
     end_projections = [(view, holes, matrix) for view, holes, matrix, flat in hole_views
-                       if not flat and get_value(view, "Type") != 2 and _groups(holes)]
+                       if not flat and get_value(view, "Type") != 2 and (len(holes) == 1 or _groups(holes))]
     if not end_projections:
         return 0, 0
     layout = DimensionTextLayout(doc, frame)
@@ -593,6 +613,19 @@ def add_hole_quantities(doc, frame, hole_views, cut_diameters):
     covered_tap_drills = set()
     hidden = 0
     for view, holes, matrix in end_projections:
+        if len(holes) == 1 and not holes[0].profile[2]:
+            hole = holes[0]
+            name = get_value(view, "GetName2")
+            for item in layout.items:
+                if (get_value(item.view, "GetName2") != name or item.kind != DIAMETER
+                        or _optional(item.annotation, "Visible") != VISIBLE):
+                    continue
+                label = _diameter_label(item.display, item.annotation, item.dimension, matrix, hole.bores)
+                if label is not None and (bore := label[0]) is not None and not _arrows_span_hole(
+                        item.annotation, hole.center, bore.radius*matrix[12], diagonal=True):
+                    _route_group_diameter(doc, layout, view, item, holes, bore, matrix, holes,
+                                          used_centers=used_centers[name], diagonal=True)
+            continue
         current, removed, taps = _add_view_quantities(doc, view, holes, matrix, layout,
                                                       used_centers[get_value(view, "GetName2")])
         placed.extend(current)
