@@ -40,7 +40,12 @@ def _publish_pair(drawing, pdf, output, stem):
     return destinations
 
 
-def run_batch(parts_dir: Path, out_dir: Path, *, on_progress=None):
+SHEET_FORMATS = ("A0", "A1", "A2", "A3", "A4", "A5")
+
+
+def run_batch(parts_dir: Path, out_dir: Path, *, on_progress=None, sheet="auto"):
+    if sheet not in ("auto", *SHEET_FORMATS):
+        raise ValueError(f"Неизвестный формат листа — {sheet}")
     parts_dir, out_dir = Path(parts_dir).resolve(), Path(out_dir).resolve()
     if not parts_dir.is_dir():
         raise ValueError(f"Папка моделей не найдена — {parts_dir}")
@@ -64,7 +69,7 @@ def run_batch(parts_dir: Path, out_dir: Path, *, on_progress=None):
         for index, part in enumerate(parts, 1):
             print(f"[{index}/{len(parts)}] {part.name}", flush=True)
             try:
-                drawing, pdf = solidworks.convert_part(app, part, template, Path(folder))
+                drawing, pdf = solidworks.convert_part(app, part, template, Path(folder), sheet=sheet)
                 final_drawing, final_pdf = _publish_pair(drawing, pdf, out_dir, part.stem)
                 print(f"    {final_drawing.name} · {final_pdf.name}", flush=True)
                 published += 1
@@ -85,9 +90,11 @@ def main(argv=None):
         prog="gostinator", description="Пакетная генерация чертежей SolidWorks")
     parser.add_argument("--parts-dir", type=Path, required=True, help="Папка с моделями .SLDPRT")
     parser.add_argument("--out-dir", type=Path, required=True, help="Папка для чертежей и PDF")
+    parser.add_argument("--sheet", type=lambda value: "auto" if value.lower() == "auto" else value.upper(),
+                        choices=("auto", *SHEET_FORMATS), default="auto", help="Формат листа")
     args = parser.parse_args(argv)
     try:
-        return run_batch(args.parts_dir, args.out_dir)
+        return run_batch(args.parts_dir, args.out_dir, sheet=args.sheet)
     except Exception as exc:
         print(f"[ERROR] {exc}", file=sys.stderr, flush=True)
         return 2

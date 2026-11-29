@@ -41,6 +41,7 @@ class Model:
     bores: tuple[Bore, ...]
     sheet_metal: bool
     outside_loops: tuple[tuple[int, int], ...] = ()
+    prism_axes: tuple[int, ...] = ()
 
     @property
     def spans(self):
@@ -112,6 +113,41 @@ def _outer_loops(faces, bounds):
     return tuple(tuple(side) for side in counts)
 
 
+def _prism_axes(faces, bounds):
+    """Find directions with two congruent end faces and an invariant profile."""
+    caps = [set() for _ in range(3)]
+    possible = set(range(3))
+    for face in faces:
+        box = get_value(face, "GetBox")
+        if not box or len(box) != 6:
+            return ()
+        normal = get_value(face, "Normal")
+        if normal and len(normal) == 3 and any(normal):
+            through = {axis for axis in possible if abs(normal[axis]) <= 1-NORMAL_TOLERANCE}
+            cap_axis = axis_of(normal)
+        else:
+            surface = get_value(face, "GetSurface")
+            cylinder = get_value(surface, "CylinderParams") if get_value(surface, "IsCylinder") else None
+            through = {axis_of(cylinder[3:6])} if cylinder else set()
+            cap_axis = None
+        for axis in tuple(possible):
+            low, high = bounds[axis], bounds[axis+3]
+            if axis in through and abs(box[axis]-low) <= POSITION_TOLERANCE \
+                    and abs(box[axis+3]-high) <= POSITION_TOLERANCE:
+                continue
+            if axis == cap_axis:
+                side = int(normal[axis] > 0)
+                limit = high if side else low
+                if (side not in caps[axis] and abs(box[axis]-limit) <= POSITION_TOLERANCE
+                        and abs(box[axis+3]-limit) <= POSITION_TOLERANCE):
+                    caps[axis].add(side)
+                    continue
+            possible.remove(axis)
+        if not possible:
+            return ()
+    return tuple(axis for axis in sorted(possible) if caps[axis] == {0, 1})
+
+
 def read_model(doc):
     bodies = get_value(doc, "GetBodies2", 0, False) or ()
     if not bodies:
@@ -129,8 +165,9 @@ def read_model(doc):
         return Model(bounds, (), False)
     body = bodies[0]
     faces = tuple(map(as_dispatch, get_value(body, "GetFaces") or ()))
-    return Model(bounds, _read_cylinders(faces), bool(get_value(body, "IsSheetMetal")),
-                 _outer_loops(faces, bounds))
+    sheet_metal = bool(get_value(body, "IsSheetMetal"))
+    return Model(bounds, _read_cylinders(faces), sheet_metal, _outer_loops(faces, bounds),
+                 () if sheet_metal else _prism_axes(faces, bounds))
 
 
 def primary_axis(model):
@@ -142,7 +179,8 @@ def primary_axis(model):
     bore_counts = [
         len({bore.center for bore in model.bores if bore.axis == axis}) for axis in range(3)
     ]
-    return max((2, 1, 0), key=lambda a: areas[a] / largest + min(bore_counts[a], 8) * .18)
+    axes = [axis for axis in (2, 1, 0) if not model.prism_axes or axis in model.prism_axes]
+    return max(axes, key=lambda a: areas[a] / largest + min(bore_counts[a], 8) * .18)
 
 
 def perpendicular_flange_profile(model):
@@ -168,13 +206,22 @@ def choose_section(model, axis):
         return None
     transverse = tuple(i for i in range(3) if i != axis)
     width = min(model.spans[i] for i in transverse)
+    center = tuple((model.bounds[i]+model.bounds[i+3])/2 for i in transverse)
+    radii = [max(b.radius for b in group) for group in groups]
+    # A central opening with distinctly smaller holes around it is still
+    # the principal feature when the outer stock is widened or narrowed.
+    second_radius = sorted(radii, reverse=True)[1] if len(radii) > 1 else None
+    central = [group for group, radius in zip(groups, radii)
+               if second_radius is not None and radius >= 2*second_radius
+               and all(abs(a-b) <= POSITION_TOLERANCE for a, b in zip(group[0].center, center))
+               and max(b.high-b.low for b in group) >= .85*model.spans[axis]]
     dominant = [
         group for group in groups
-        if max(b.radius for b in group) >= .26 * width
+        if group in central or max(b.radius for b in group) >= .26 * width
         or (len({round(b.radius / POSITION_TOLERANCE) for b in group}) > 1
             and max(b.radius for b in group) >= .15 * width)
     ]
-    if not dominant or (len(groups) > 8 and len(dominant) < len(groups) / 3):
+    if not dominant or (not central and len(groups) > 8 and len(dominant) < len(groups) / 3):
         return None
     candidates = []
     for cross in (0, 1):
@@ -183,7 +230,8 @@ def choose_section(model, axis):
             coordinate = exemplar[0].center[cross]
             intersected = [group for group in groups
                            if abs(group[0].center[cross] - coordinate) < POSITION_TOLERANCE]
-            score = (sum(g in dominant for g in intersected), len(intersected), model.spans[along])
+            score = (any(g in central for g in intersected), sum(g in dominant for g in intersected),
+                     len(intersected), model.spans[along])
             candidates.append((score, Section(along, coordinate, tuple(b for group in intersected for b in group))))
     return max(candidates, key=lambda row: row[0])[1]
 

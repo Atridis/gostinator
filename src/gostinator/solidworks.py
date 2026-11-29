@@ -154,7 +154,7 @@ def _export_saved_flat_pdf(app, target, pdf):
         raise RuntimeError("В сохранённом чертеже SolidWorks не подтвердил контур развёртки")
 
 
-def convert_part(app, part, template, staging):
+def convert_part(app, part, template, staging, *, sheet="auto"):
     """Generate native views and publishable files without reading the PDF."""
     from .model_geometry import read_model
 
@@ -174,7 +174,7 @@ def convert_part(app, part, template, staging):
                 copy2(part, cached_model)
                 with _open_document(app, cached_model, read_only=False) as writable:
                     pair = _generate_drawing(app, cached_model, template, staging,
-                                             model, writable_flat_source=writable)
+                                             model, writable_flat_source=writable, sheet=sheet)
                 _export_saved_flat_pdf(app, *pair)
                 print(f"    Связанная модель развёртки — {cached_model}", flush=True)
                 return pair
@@ -187,25 +187,27 @@ def convert_part(app, part, template, staging):
                     raise RuntimeError(f"Не удалось выгрузить PDF с развёрткой — {exc}") from exc
                 print(f"[WARN] Развёртка пропущена — {exc}", flush=True)
         try:
-            return _generate_drawing(app, part, template, staging, model)
+            return _generate_drawing(app, part, template, staging, model, sheet=sheet)
         except NativeDraftError as exc:
             if model is None:
                 raise
             print(f"[WARN] Выбраны стандартные виды — {exc}", flush=True)
-            return _generate_drawing(app, part, template, staging, None)
+            return _generate_drawing(app, part, template, staging, None, sheet=sheet)
 
 
 class NativeDraftError(RuntimeError):
     """The optional drawing geometry could not be safely applied."""
 
 
-def _generate_drawing(app, part, template, staging, model, *, writable_flat_source=None):
-    from .annotation_layout import arrange_dimensions, omit_repeated_section_scales, set_black_dimension_color
+def _generate_drawing(app, part, template, staging, model, *, writable_flat_source=None, sheet="auto"):
+    from .annotation_layout import (
+        arrange_dimensions, omit_repeated_section_scales, set_black_dimension_color, symmetry_axes, view_strokes,
+    )
     from .drawing_dimensions import add_dimensions, prune_duplicate_bore_diameters, prune_model_dimensions
-    from .drawing_views import add_view_centerlines, create_flat_pattern, create_views, sheet_frame
+    from .drawing_views import add_view_centerlines, create_flat_pattern, create_views, drawing_views, sheet_frame
     from .hole_annotations import add_hole_center_marks, add_hole_quantities
     from .sheet_layout import (
-        Layout, PAPERS, Paper, choose_layout, configure_sheet, installed_formats,
+        A5, Layout, PAPERS, Paper, choose_layout, configure_sheet, installed_formats,
         synchronize_sheet_scale,
     )
     from .title_block import fit_title_block
@@ -220,11 +222,20 @@ def _generate_drawing(app, part, template, staging, model, *, writable_flat_sour
         layout = None
         include_flat = writable_flat_source is not None
         formats = installed_formats(app)
+        fixed = sheet != "auto"
+        resize_a4 = fixed and sheet == "A5" and A5 not in formats and PAPERS[0] in formats
+        if resize_a4:
+            formats[A5] = formats[PAPERS[0]]
+        papers = tuple(paper for paper in (*PAPERS, A5) if paper in formats
+                       and (paper.name == sheet if fixed else paper != A5))
+        if fixed and not papers:
+            raise RuntimeError(f"Не найден шаблон рамки для формата {sheet}")
         if model is not None:
-            if formats:
+            if papers:
                 layout = choose_layout(model, frame.first_angle, include_flat,
-                                       papers=tuple(p for p in PAPERS if p in formats))
-                configure_sheet(drawing, layout, formats[layout.paper], frame.first_angle)
+                                       papers=papers, fixed=fixed)
+                configure_sheet(drawing, layout, formats[layout.paper], frame.first_angle,
+                                resize_a4=resize_a4)
                 frame = sheet_frame(drawing)
                 scale_text = f"{layout.scale:g}:1" if layout.scale >= 1 else f"1:{1/layout.scale:g}"
                 print(f"    Лист {layout.paper.name}, масштаб {scale_text}", flush=True)
@@ -233,11 +244,12 @@ def _generate_drawing(app, part, template, staging, model, *, writable_flat_sour
                 layout = choose_layout(model, frame.first_angle, include_flat, papers=(paper,))
                 print("[WARN] Установленный формат листа ГОСТ не найден, "
                       "используется текущий шаблон", flush=True)
-        elif formats:
+        elif papers:
             # Surface models and unsupported feature sets still need a
             # native frame around SolidWorks' own standard views.
-            paper = min(formats, key=lambda item: abs(item.width-frame.width) + abs(item.height-frame.height))
-            configure_sheet(drawing, Layout(paper, 1., (), ()), formats[paper], frame.first_angle)
+            paper = min(papers, key=lambda item: abs(item.width-frame.width) + abs(item.height-frame.height))
+            configure_sheet(drawing, Layout(paper, 1., (), ()), formats[paper], frame.first_angle,
+                            resize_a4=resize_a4)
             frame = sheet_frame(drawing)
         try:
             views = create_views(drawing, part, model, frame, layout)
@@ -264,7 +276,7 @@ def _generate_drawing(app, part, template, staging, model, *, writable_flat_sour
                 skipped = prune_model_dimensions(drawing)
                 count, cut_diameters, section_axes, hole_views = add_dimensions(
                     drawing, model, frame, flat_model=flat_model)
-                visible, moved, hidden = arrange_dimensions(drawing, frame)
+                visible, moved, hidden = arrange_dimensions(drawing, frame, model=model)
                 duplicates = prune_duplicate_bore_diameters(drawing, model, cut_diameters)
             except (AttributeError, RuntimeError, com_error) as exc:
                 raise NativeDraftError(str(exc)) from exc
@@ -289,9 +301,22 @@ def _generate_drawing(app, part, template, staging, model, *, writable_flat_sour
             except (AttributeError, com_error) as exc:
                 print(f"[WARN] Не удалось добавить осевые в разрез — {exc}", flush=True)
             try:
+                symmetry = {}
+                axes_added = 0
+                for view in drawing_views(drawing):
+                    if get_value(view, "Type") == 2 or get_value(view, "IsFlatPatternView"):
+                        continue
+                    strokes = view_strokes(view, get_value(view, "GetOutline")[:4])
+                    axes = symmetry_axes(strokes, get_value(view, "ScaleDecimal"))
+                    if axes:
+                        axes_added += add_view_centerlines(drawing, view, axes)
+                        symmetry[get_value(view, "GetName2")] = axes
+                if axes_added:
+                    print(f"    Осей симметрии — {axes_added}", flush=True)
                 marks = links = 0
                 for view, holes, matrix, _ in hole_views:
-                    made, joined = add_hole_center_marks(drawing, view, holes, matrix[12])
+                    made, joined = add_hole_center_marks(
+                        drawing, view, holes, matrix[12], symmetry=symmetry.get(get_value(view, "GetName2"), ()))
                     marks += made
                     links += joined
                 if marks:

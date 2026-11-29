@@ -3,15 +3,73 @@ from types import SimpleNamespace
 
 import pytest
 
+from gostinator import drawing_dimensions
+from gostinator.annotation_layout import LinearSpan
 from gostinator.drawing_dimensions import (
     Anchor, Circle, Line, Task, _arc_vertex_shift, _blank_extent_tasks, _closed_inner_contours, _corner_cut_tasks,
-    _cut_depth, _depth_extends_past_material, _folded_profile_shift, _geometry_key,
-    _overall_tasks, _physical_profile_key, _recess_tasks, _section_axis_lines,
-    _section_datums, _section_depth_task, _section_frame, _select_section_edge, _stock_span_tasks,
+    _cut_depth, _depth_extends_past_material, _drawing_vertex_shift, _folded_profile_shift, _geometry_key,
+    _matches_span, _model_feature, _overall_tasks, _physical_profile_key, _recess_tasks, _section_axis_lines,
+    _section_datums, _section_depth_task, _section_frame, _select_section_edge,
+    _sketch_size_without_geometry, _stock_span_tasks, _witness_roots,
     prune_duplicate_bore_diameters,
 )
 from gostinator.drawing_views import _flat_plane, project
 from gostinator.model_geometry import Bore, Model, Section, _read_cylinders, choose_section, needs_reverse, primary_axis
+
+
+def test_section_follows_central_opening_when_stock_changes():
+    holes = (Bore(2, (0., 0.), .012, 0., .010),
+             Bore(2, (-.025, 0.), .002, 0., .010),
+             Bore(2, (.025, 0.), .002, 0., .010))
+    for half_width in (.032, .050, .095):
+        model = Model((-half_width, -half_width, 0., half_width, half_width, .010), holes, False)
+        section = choose_section(model, 2)
+        assert section is not None and section.coordinate == 0.
+        assert section.along == 0 and section.bores == holes
+
+
+def test_same_length_at_a_different_station_is_not_an_imported_duplicate():
+    anchors = (
+        Anchor(None, (0., 0., 0.), (.02, .03, 0.)),
+        Anchor(None, (.01, 0., 0.), (.03, .03, 0.)),
+    )
+    task = Task(anchors, 2, .01, 0)
+    assert _matches_span(task, {0: [(.02, .03)]})
+    assert not _matches_span(task, {0: [(.08, .09)]})
+    assert not _matches_span(task, {1: [(.02, .03)]})
+
+
+def test_flat_envelope_tasks_are_available_in_the_priority_pass(monkeypatch):
+    model = Model((0., 0., 0., .025, .040, .002), (), True)
+    matrix = (1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0.)
+    view = SimpleNamespace(IsFlatPatternView=True, Type=7, GetName2="Flat",
+                           GetOutline=(0., 0., .025, .040))
+    doc = SimpleNamespace(ViewZoomtofit2=lambda: None, ClearSelection2=lambda _: None)
+    vertices = [Anchor(None, (x, y, 0.), (x, y, 0.))
+                for x, y in ((0., 0.), (.025, 0.), (0., .040), (.025, .040))]
+    contour = (((0., 0.), (.025, 0.)), ((.025, 0.), (.025, .040)))
+    monkeypatch.setattr(drawing_dimensions, "drawing_views", lambda _: (view,))
+    monkeypatch.setattr(drawing_dimensions, "view_strokes", lambda *_: contour)
+    monkeypatch.setattr(drawing_dimensions, "transform_of", lambda _: matrix)
+    monkeypatch.setattr(drawing_dimensions, "_anchors", lambda *_: (vertices, (), ()))
+    monkeypatch.setattr(drawing_dimensions, "_label", lambda *args, **kwargs: (.03, .05))
+    created = []
+    monkeypatch.setattr(drawing_dimensions, "_create",
+                        lambda doc, view, task, position, matrix: created.append(task.nominal) or object())
+    assert drawing_dimensions.add_dimensions(doc, model, None, flat_model=model)[0] == 2
+    assert created == [.025, .040]
+
+
+def test_rotated_view_vertices_can_include_sheet_position():
+    matrix = (0., 1., 0., -1., 0., 0., 0., 0., 1., .1, .18, 0., 1., 0., 0., 0.)
+    contour = (.05, .14, .15, .22)
+    points = ((-.04, -.05, 0.), (.04, .05, 0.))
+    native = [Anchor(None, p, project(p, matrix)) for p in points]
+    displaced = [(.1+x, .18+y, z) for x, y, z in points]
+    shifted = [Anchor(None, p, project(p, matrix)) for p in displaced]
+    assert _drawing_vertex_shift(native, matrix, contour, (.1, .18)) is None
+    assert _drawing_vertex_shift(shifted, matrix, contour, (.1, .18)) == (.1, .18, 0.)
+    assert _drawing_vertex_shift(shifted, matrix, contour, (.1, .17)) is None
 
 
 def _bore(center, radius, low, high, axis=2):
@@ -26,10 +84,37 @@ def test_cut_depth_requires_a_subtractive_feature_and_matching_depth_parameter()
     imported = SimpleNamespace(GetFeatureOwner=cut, GetSystemValue2=lambda *_: .006)
     stock = SimpleNamespace(GetFeatureOwner=boss, GetSystemValue2=lambda *_: .02)
     other_cut_parameter = SimpleNamespace(GetFeatureOwner=cut, GetSystemValue2=lambda *_: .004)
-    assert _cut_depth(None, imported, "D2@Cut@Piece.Part") == .006
-    assert _cut_depth(None, stock, "D1@Boss@Piece.Part") is None
-    assert _cut_depth(None, other_cut_parameter, "D3@Cut@Piece.Part") is None
-    assert _cut_depth(None, imported, "RD1@Section@Sheet.Drawing") is None
+    assert _cut_depth(imported, cut, "Cut") == .006
+    assert _cut_depth(stock, boss, "Boss") is None
+    assert _cut_depth(other_cut_parameter, cut, "Cut") is None
+    assert _model_feature(None, imported, "RD1@Section@Sheet.Drawing") is None
+
+
+def test_move_face_operations_require_drawing_attachments(monkeypatch):
+    operation = SimpleNamespace(GetTypeName2="MoveFace")
+    phantom = SimpleNamespace(Visible=1, IsDangling=False, GetAttachedEntityCount3=0)
+    measured = SimpleNamespace(Visible=1, IsDangling=False, GetAttachedEntityCount3=2)
+    displays = tuple(SimpleNamespace(Type2=2, GetAnnotation=annotation,
+                                     GetDimension2=lambda _, index=index: SimpleNamespace(
+                                         FullName=f"D{index}@Feature@Piece.Part", GetFeatureOwner=operation))
+                     for index, annotation in enumerate((phantom, measured), 1))
+    view = SimpleNamespace(GetDisplayDimensions=displays)
+    monkeypatch.setattr(drawing_dimensions, "drawing_views", lambda _: (view,))
+    assert drawing_dimensions.prune_model_dimensions(object()) == 1
+    assert (phantom.Visible, measured.Visible) == (3, 1)
+
+
+def test_sketch_witnesses_distinguish_real_centers_and_construction_stations():
+    span = LinearSpan(0, .010, .017, .003)
+    lines = (((.010, .002), (.010, .020)), ((.017, .002), (.017, .020)),
+             ((.010, .003), (.017, .003)))
+    roots = _witness_roots(span, lines)
+    assert roots == [(.010, .020), (.017, .020)]
+    rails = (((.010, .015), (.010, .025)), ((.010, .020), (.030, .020)))
+    assert _sketch_size_without_geometry(roots, span.axis, rails, (), 1.)
+    assert not _sketch_size_without_geometry(roots, span.axis, rails, ((.017, .020),), 1.)
+    assert not _sketch_size_without_geometry((), span.axis, rails, (), 1.)
+    assert not _witness_roots(span, lines[:1])
 
 
 def test_cut_length_checks_the_real_material_end_and_keeps_depths_inside_stock():

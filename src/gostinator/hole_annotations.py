@@ -7,7 +7,7 @@ from re import fullmatch
 from pythoncom import VT_DISPATCH, com_error
 from win32com.client import VARIANT
 
-from .annotation_layout import DimensionTextLayout, _line_crossings, dimension_lines, text_geometry
+from .annotation_layout import DimensionTextLayout, _distance_to_stroke, _line_crossings, dimension_lines, text_geometry
 from .drawing_dimensions import (
     Circle, DIAMETER, Task, VISIBLE, _create, _discard, _hide, _optional, _plain_diameter, _projected_bore,
 )
@@ -188,7 +188,7 @@ def _mark(doc, view, hole, scale):
     return True
 
 
-def add_hole_center_marks(doc, view, holes, scale):
+def add_hole_center_marks(doc, view, holes, scale, *, symmetry=()):
     if not holes or not get_value(doc, "ActivateView", get_value(view, "GetName2")):
         return 0, 0
     try:
@@ -197,7 +197,11 @@ def add_hole_center_marks(doc, view, holes, scale):
         get_value(doc, "ClearSelection2", True)
         get_value(doc, "ActivateView", "")
     groups = [(group, _pitch_circle(group, marked, scale)) for group in _groups(marked)]
-    axes = tuple(axis_connections(marked, scale, groups=[group for group, circle in groups if circle is None]))
+    axes = [line for line in axis_connections(marked, scale,
+            groups=[group for group, circle in groups if circle is None])
+            if not any(all(_distance_to_stroke(point[:2], tuple(end[:2] for end in axis))
+                           <= TOLERANCE*scale for point in line)
+                       for axis in symmetry)]
     circles = [circle for _, circle in groups if circle is not None]
     return len(marked), add_view_centerlines(doc, view, axes, circles=circles)
 

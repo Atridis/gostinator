@@ -7,7 +7,10 @@ from re import fullmatch
 from pythoncom import VT_DISPATCH, com_error
 from win32com.client import VARIANT
 
-from .annotation_layout import geometry_outline, view_strokes, visible_dimensions
+from .annotation_layout import (
+    CHAIN_TOLERANCE, VisibleDimension, _distance_to_stroke, _linear_span, dimension_lines,
+    envelope_span, geometry_outline, view_strokes, visible_dimensions,
+)
 from .drawing_views import drawing_views, project, transform_of
 from .model_geometry import (
     Bore, POSITION_TOLERANCE as TOLERANCE, axis_of, choose_section, perpendicular_flange_profile, primary_axis,
@@ -78,7 +81,7 @@ def _visible(view, kind):
     return tuple(map(as_dispatch, values or ()))
 
 
-def _section_silhouettes(view, matrix):
+def _visible_silhouettes(view, matrix):
     for edge in _visible(view, 4):
         curve = _optional(edge, "GetCurve")
         if curve is None or not _optional(curve, "IsLine"):
@@ -136,8 +139,9 @@ def _key(kind, value):
     return (LINEAR if kind in (11, 12) else kind, round(value / TOLERANCE))
 
 
-def _existing(view):
-    used = set()
+def _existing(view, contour):
+    used, envelopes = set(), set()
+    spans = defaultdict(list)
     for display in _optional(view, "GetDisplayDimensions") or ():
         dimension = _optional(display, "GetDimension2", 0)
         annotation = _optional(display, "GetAnnotation")
@@ -146,8 +150,37 @@ def _existing(view):
         value = _optional(dimension, "GetSystemValue2", "")
         kind = _optional(display, "Type2")
         if kind is not None and isinstance(value, (int, float)):
-            used.add(_key(kind, value))
-    return used
+            key = _key(kind, value)
+            if key[0] != LINEAR:
+                used.add(key)
+            span = _linear_span(VisibleDimension(view, display, annotation, dimension, kind))
+            if span is not None:
+                spans[span.axis].append((span.start, span.end))
+                if envelope_span(span, contour):
+                    envelopes.add((span.axis, key))
+    return used, envelopes, spans
+
+
+def _matches_span(task, spans):
+    if task.kind != LINEAR or len(task.targets) != 2:
+        return False
+    start, end = sorted(a.sheet[task.direction] for a in task.targets)
+    return any(max(abs(start-low), abs(end-high)) <= CHAIN_TOLERANCE
+               for low, high in spans.get(task.direction, ()))
+
+
+def _overall_axis(task, matrix, model):
+    if task.kind != LINEAR or len(task.targets) != 2:
+        return None
+    axis = axis_of(matrix[task.direction:9:3])
+    if axis is None:
+        return None
+    low, high = sorted(a.model[axis] for a in task.targets)
+    if isclose(task.nominal, model.spans[axis], abs_tol=2*TOLERANCE, rel_tol=0.) and (
+            task.overall or (abs(low-model.bounds[axis]) <= TOLERANCE
+                             and abs(high-model.bounds[axis+3]) <= TOLERANCE)):
+        return axis
+    return None
 
 
 def _geometry_key(task, matrix, normal, view_scope=None):
@@ -197,6 +230,24 @@ def _registered_vertices(vertices, lines, matrix, shift):
             [replace(line, ends=tuple(map(register, line.ends))) for line in lines])
 
 
+def _drawing_vertex_shift(vertices, matrix, contour, position):
+    if not vertices or contour is None or not position or len(position) < 2:
+        return None
+    # Some drawing bodies include IView.Position in otherwise model-space
+    # vertex coordinates. Only subtract it when both extents then match.
+    shift = (*position[:2], 0.)
+    offset = tuple(a-b for a, b in zip(project(shift, matrix), matrix[9:12]))
+    tolerance = max(2*TOLERANCE*matrix[12], 1e-6)
+    bounds = tuple(limit(v.sheet[axis] for v in vertices)
+                   for limit in (min, max) for axis in (0, 1))
+    if max(abs(a-b) for a, b in zip(bounds, contour)) <= tolerance:
+        return None
+    if all(abs(bounds[i] - offset[i % 2] - contour[i]) <= tolerance
+           for i in range(4)):
+        return shift
+    return None
+
+
 def _arc_vertex_shift(vertices, circles, position):
     # Drawing vertices can include the view position while the corresponding
     # curve parameters are returned in model coordinates.
@@ -227,8 +278,7 @@ def _profile_interval(profile):
     return axis, tuple(sorted(point[axis] for point in ends))
 
 
-def _cut_depth(view, dimension, name):
-    """Return the value only for a verified depth of an extruded cut."""
+def _model_feature(view, dimension, name):
     if not isinstance(name, str) or not name.casefold().endswith(".part"):
         return None
     owner = _optional(dimension, "GetFeatureOwner")
@@ -237,11 +287,11 @@ def _cut_depth(view, dimension, name):
         source = _optional(view, "ReferencedDocument")
         if len(components) == 3 and source is not None:
             owner = _optional(source, "FeatureByName", components[1])
-    if owner is None:
-        return None
-    kind = _optional(owner, "GetTypeName2")
-    if kind == "ICE":
-        kind = _optional(owner, "GetTypeName")
+    return owner
+
+
+def _cut_depth(dimension, owner, kind):
+    """Return the value only for a verified depth of an extruded cut."""
     if kind not in ("Cut", "CutThin"):
         return None
     definition = _optional(owner, "GetDefinition")
@@ -279,13 +329,46 @@ def _depth_extends_past_material(tips, strokes, nominal, scale):
     return (low <= station(start) <= high) != (low <= station(end) <= high)
 
 
+def _witness_roots(span, lines):
+    roots = []
+    across = 1 - span.axis
+    for station in (span.start, span.end):
+        witnesses = [(a, b) for a, b in lines
+                     if max(abs(a[span.axis]-station), abs(b[span.axis]-station)) <= CHAIN_TOLERANCE
+                     and min(a[across], b[across])-CHAIN_TOLERANCE <= span.baseline
+                     <= max(a[across], b[across])+CHAIN_TOLERANCE]
+        if not witnesses:
+            return ()
+        line = max(witnesses, key=lambda ends: abs(ends[0][across]-ends[1][across]))
+        roots.append(max(line, key=lambda point: abs(point[across]-span.baseline)))
+    return roots
+
+
+def _sketch_size_without_geometry(roots, axis, strokes, centers, scale):
+    tolerance = max(4*TOLERANCE*scale, CHAIN_TOLERANCE/2)
+
+    def supported(point):
+        if any(dist(point, center) <= tolerance for center in centers):
+            return True
+        # The middle of a straight edge parallel to the dimension line
+        # cannot define an individual station on that line.
+        return any(min(dist(point, a), dist(point, b)) <= tolerance
+                   or (abs(a[1-axis]-b[1-axis]) > tolerance
+                       and _distance_to_stroke(point, (a, b)) <= tolerance)
+                   for a, b in strokes)
+
+    return bool(roots and strokes) and not all(map(supported, roots))
+
+
 def prune_model_dimensions(doc):
-    """Hide duplicates, dangling marks and cut lengths extending past stock."""
+    """Hide duplicate, dangling and unsupported modeling dimensions."""
     names = set()
     removed = 0
     zoomed = False
     for view in drawing_views(doc):
         strokes = None
+        centers = None
+        scale = None
         for display in _optional(view, "GetDisplayDimensions") or ():
             annotation = _optional(display, "GetAnnotation")
             if annotation is None or _optional(annotation, "Visible") != VISIBLE:
@@ -296,22 +379,46 @@ def prune_model_dimensions(doc):
             if dangling or (name and name in names):
                 removed += _hide(annotation)
                 continue
-            if dimension is not None and _optional(display, "Type2") in (LINEAR, 11, 12):
-                nominal = _cut_depth(view, dimension, name)
-                if nominal is not None:
+            dimension_kind = _optional(display, "Type2")
+            if dimension is not None and dimension_kind in (LINEAR, 11, 12):
+                owner = _model_feature(view, dimension, name)
+                kind = _optional(owner, "GetTypeName2") if owner is not None else None
+                if kind == "ICE":
+                    kind = _optional(owner, "GetTypeName")
+                # A Move Face distance records the displacement from the
+                # preceding model state. Keep separately measured edges.
+                if kind == "MoveFace" and _optional(annotation, "GetAttachedEntityCount3") == 0:
+                    if _hide(annotation):
+                        removed += 1
+                        continue
+                nominal = _cut_depth(dimension, owner, kind)
+                if kind == "ProfileFeature" or nominal is not None:
                     if not zoomed:
                         get_value(doc, "ViewZoomtofit2")
                         zoomed = True
-                    data = _optional(annotation, "GetDisplayData")
-                    if data is not None and _optional(data, "GetArrowHeadCount") == 2:
-                        tips = [_optional(data, "GetArrowHeadAtIndex2", i) for i in range(2)]
-                        if strokes is None:
-                            box = get_value(view, "GetOutline")[:4]
-                            strokes = view_strokes(view, box)
+                    if strokes is None:
+                        box = get_value(view, "GetOutline")[:4]
+                        strokes = view_strokes(view, box)
                         scale = _optional(view, "ScaleDecimal")
-                        if scale and _depth_extends_past_material(tips, strokes, nominal, scale) and _hide(annotation):
-                            removed += 1
-                            continue
+                    data = _optional(annotation, "GetDisplayData")
+                    unsupported = False
+                    if strokes and scale and nominal is not None and _optional(data, "GetArrowHeadCount") == 2:
+                        tips = [_optional(data, "GetArrowHeadAtIndex2", i) for i in range(2)]
+                        unsupported = _depth_extends_past_material(tips, strokes, nominal, scale)
+                    elif strokes and scale and kind == "ProfileFeature":
+                        item = VisibleDimension(view, display, annotation, dimension, dimension_kind)
+                        span = _linear_span(item, display_data=data)
+                        roots = _witness_roots(span, dimension_lines(annotation, display_data=data)) \
+                            if span is not None else ()
+                        if roots:
+                            if centers is None:
+                                _, circles, _ = _anchors(view, transform_of(view))
+                                centers = tuple(circle.anchor.sheet[:2] for circle in circles
+                                                if circle.fraction >= .19)
+                            unsupported = _sketch_size_without_geometry(roots, span.axis, strokes, centers, scale)
+                    if unsupported and _hide(annotation):
+                        removed += 1
+                        continue
             if name:
                 names.add(name)
     return removed
@@ -418,25 +525,33 @@ def _pair_on_axis(anchors, at_low, at_high, direction, tolerance):
     return None
 
 
-def _overall_tasks(vertices, matrix, *, minimum=.003):
+def _overall_tasks(vertices, matrix, *, minimum=TOLERANCE, contour=None, lines=()):
     if not vertices:
         return
     scale = matrix[12]
     tolerance = max(scale * TOLERANCE, 1e-6)
     for direction in (0, 1):
-        low = min(anchor.sheet[direction] for anchor in vertices)
-        high = max(anchor.sheet[direction] for anchor in vertices)
+        if contour is None:
+            low = min(anchor.sheet[direction] for anchor in vertices)
+            high = max(anchor.sheet[direction] for anchor in vertices)
+        else:
+            low, high = contour[direction], contour[direction+2]
         if (high - low) / scale < minimum:
             continue
         pair = _pair_on_axis(vertices, low, high, direction, tolerance)
         if pair:
             yield Task(pair, LINEAR, (high - low) / scale, direction, overall=True)
-            continue
-        # An irregular stock profile can reach its two true limits at
-        # staggered corners. Dimension the axis projection, not the diagonal.
-        a = min(vertices, key=lambda anchor: anchor.sheet[direction])
-        b = max(vertices, key=lambda anchor: anchor.sheet[direction])
-        yield Task((a, b), LINEAR, (high - low) / scale, direction, projected=True, overall=True)
+        else:
+            # An irregular profile can reach the two limits at different
+            # stations. Measure their projection on the sheet axis.
+            a = min(vertices, key=lambda anchor: anchor.sheet[direction])
+            b = max(vertices, key=lambda anchor: anchor.sheet[direction])
+            if abs(a.sheet[direction]-low) <= tolerance and abs(b.sheet[direction]-high) <= tolerance:
+                yield Task((a, b), LINEAR, (high - low) / scale, direction, projected=True, overall=True)
+        if contour is not None and lines:
+            rails = _parallel_extent_rails(lines, contour, direction, scale)
+            if rails:
+                yield Task(rails, LINEAR, (high - low) / scale, direction, projected=True, overall=True)
 
 
 def _blank_extent_tasks(vertices, matrix, contour, circles=(), lines=()):
@@ -450,7 +565,7 @@ def _blank_extent_tasks(vertices, matrix, contour, circles=(), lines=()):
         # selected endpoints with the actual displayed blank contour instead.
         if isclose(task.nominal, span, abs_tol=2*TOLERANCE, rel_tol=0.):
             done.add(direction)
-            rails = _parallel_blank_sides(lines, contour, direction, matrix[12])
+            rails = _parallel_extent_rails(lines, contour, direction, matrix[12])
             yield replace(task, targets=rails or task.targets, projected=True)
     normal = axis_of(matrix[2:9:3])
     arcs = [circle for circle in circles if circle.axis == normal and .20 <= circle.fraction <= .55]
@@ -470,7 +585,7 @@ def _blank_extent_tasks(vertices, matrix, contour, circles=(), lines=()):
                        arc_ends=first_arc+second_arc)
 
 
-def _parallel_blank_sides(lines, contour, direction, scale):
+def _parallel_extent_rails(lines, contour, direction, scale):
     # Opposite tangency points on a round-ended blank can trigger a
     # diameter display. Prefer the two parallel sides when they exist.
     tolerance = max(TOLERANCE*scale, 1e-6)
@@ -478,7 +593,7 @@ def _parallel_blank_sides(lines, contour, direction, scale):
     rails = []
     for side in (contour[direction], contour[direction+2]):
         candidates = [line for line in lines if all(abs(a.sheet[direction]-side) < tolerance for a in line.ends)
-                      and abs(line.ends[0].sheet[along]-line.ends[1].sheet[along]) > .004*scale]
+                      and abs(line.ends[0].sheet[along]-line.ends[1].sheet[along]) > tolerance]
         if not candidates:
             return ()
         rails.append(candidates)
@@ -489,7 +604,8 @@ def _parallel_blank_sides(lines, contour, direction, scale):
         return ()
     selected = max(pairs, key=lambda pair: sum(dist(*(p.sheet for p in line.ends)) for line in pair))
     return tuple(Anchor(line.entity, line.ends[0].model,
-                        tuple((a+b)/2 for a, b in zip(*(p.sheet for p in line.ends)))) for line in selected)
+                        tuple((a+b)/2 for a, b in zip(*(p.sheet for p in line.ends))),
+                        line.silhouette) for line in selected)
 
 
 def _hole_tasks(circles, lines, model, view_axis, matrix, *, cap=None, vertices=()):
@@ -501,7 +617,7 @@ def _hole_tasks(circles, lines, model, view_axis, matrix, *, cap=None, vertices=
         center = tuple(value for i, value in enumerate(point) if i != view_axis)
         bore = next((b for b in model.bores if b.axis == circle.axis
                      and dist(center, b.center) <= TOLERANCE and abs(b.radius-circle.radius) <= TOLERANCE
-                     and b.low - .002 <= point[view_axis] <= b.high + .002), None)
+                     and b.low - 2*TOLERANCE <= point[view_axis] <= b.high + 2*TOLERANCE), None)
         if bore is None:
             continue
         key = round(bore.radius / TOLERANCE)
@@ -542,15 +658,13 @@ def _hole_tasks(circles, lines, model, view_axis, matrix, *, cap=None, vertices=
 def _datum_offset(members, lines, direction, matrix):
     along = 1 - direction
     tolerance = max(TOLERANCE * matrix[12], 1e-6)
-    real_extent = max(b.anchor.sheet[along] for b in members) - min(
-        b.anchor.sheet[along] for b in members)
     choices = []
     envelope = tuple(operation(a.sheet[direction] for line in lines for a in line.ends)
                      for operation in (min, max)) if lines else ()
     for line in lines:
         a, b = line.ends
         if (abs(a.sheet[direction] - b.sheet[direction]) > tolerance
-                or abs(a.sheet[along] - b.sheet[along]) < max(real_extent, .006 * matrix[12])
+                or abs(a.sheet[along] - b.sheet[along]) <= tolerance
                 or abs(a.sheet[2] - b.sheet[2]) > tolerance
                 or not any(abs(a.sheet[direction] - outside) <= tolerance for outside in envelope)):
             continue
@@ -558,7 +672,8 @@ def _datum_offset(members, lines, direction, matrix):
         for circle in members:
             center = circle.anchor
             offset = abs(a.sheet[direction] - center.sheet[direction]) / matrix[12]
-            if low - tolerance <= center.sheet[along] <= high + tolerance and offset > circle.radius + .001:
+            if (low-tolerance <= center.sheet[along] <= high+tolerance
+                    and offset > circle.radius + TOLERANCE):
                 midpoint = tuple((x + y) / 2 for x, y in zip(a.sheet, b.sheet))
                 datum = Anchor(line.entity, a.model, midpoint)
                 choices.append((offset, Task((center, datum), LINEAR, offset, direction, projected=True)))
@@ -925,7 +1040,7 @@ def _section_frame(vertices, model, normal, matrix, box):
     center = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
     raw_center = midpoint(lambda point: project(point, matrix))
     original_center = midpoint(lambda point: project(tuple(a-b for a, b in zip(point, shift)), matrix))
-    if dist(original_center, center) + .001 < dist(raw_center, center):
+    if dist(original_center, center) + 2*TOLERANCE*matrix[12] < dist(raw_center, center):
         # The IView transform maps original coordinates, while the returned
         # entities use the translated section body. Correct the translation.
         adjusted = list(matrix)
@@ -1329,10 +1444,10 @@ def add_dimensions(doc, model, frame, *, flat_model=None):
         return 0, [], [], []
     views = [(view, bool(_optional(view, "IsFlatPatternView"))) for view in drawing_views(doc)]
     views.sort(key=lambda item: item[1])
-    if any(flat for _, flat in views):
-        get_value(doc, "ViewZoomtofit2")
+    get_value(doc, "ViewZoomtofit2")
     created_geometry = set()
     created_profiles = set()
+    covered_axes = set()
     # These generated labels get their lanes first. Imported labels will be
     # moved around them by the native text layout after dimensioning.
     text = []
@@ -1341,26 +1456,27 @@ def add_dimensions(doc, model, frame, *, flat_model=None):
     cut_diameters = []
     section_axes = []
     hole_views = []
+    plans = []
     flange_profile = perpendicular_flange_profile(model)
     for (view, flat), box in zip(views, boxes):
         matrix = transform_of(view)
         normal = axis_of(matrix[2:9:3])
         if normal is None and not flat:
             continue
-        vertices, circles, lines = _anchors(view, matrix)
         section = get_value(view, "Type") == 2
+        contour = geometry_outline(view_strokes(view, box), None)
+        vertices, circles, lines = _anchors(view, matrix)
         if not section:
             threads = () if flat else _thread_centers(view)
             holes = projected_holes(circles, flat_model if flat else model, matrix, threads)
             if holes:
                 hole_views.append((view, holes, matrix, flat))
         view_scope = get_value(view, "GetName2") if section or flat else None
-        imported = _existing(view)
-        created_in_view = set()
-        profile_shift = (_folded_profile_shift(vertices, model, normal, _optional(view, "Position"))
+        position = _optional(view, "Position")
+        profile_shift = (_folded_profile_shift(vertices, model, normal, position)
                          if model.sheet_metal and view_scope is None else None)
         if flange_profile is not None or flat:
-            shift = _arc_vertex_shift(vertices, circles, _optional(view, "Position"))
+            shift = _arc_vertex_shift(vertices, circles, position)
             if shift is None and not flat:
                 shift = profile_shift
             if shift is not None:
@@ -1372,20 +1488,37 @@ def add_dimensions(doc, model, frame, *, flat_model=None):
                 return replace(anchor, sheet=project(anchor.model, matrix))
             vertices = [reproject(vertex) for vertex in vertices]
             lines = [replace(line, ends=tuple(map(reproject, line.ends))) for line in lines]
-        contour = geometry_outline(view_strokes(view, box), None) if flat or flange_profile is not None else None
+        imported, imported_envelopes, imported_spans = _existing(view, contour)
         if flat:
-            tasks = _blank_extent_tasks(vertices, matrix, contour, circles,
-                                        lines if flange_profile is not None else ())
+            tasks = list(_blank_extent_tasks(vertices, matrix, contour, circles,
+                                             lines if flange_profile is not None else ()))
         elif flange_profile is not None:
-            tasks = _folded_flange_tasks(vertices, circles, lines, model, normal, matrix, contour,
-                                         flange_profile)
+            tasks = list(_folded_flange_tasks(vertices, circles, lines, model, normal, matrix, contour,
+                                              flange_profile))
         else:
-            tasks = list(_overall_tasks(vertices, matrix))
+            # Register the envelope independently. Interior dimensions
+            # still use the attachment coordinates of their own features.
+            envelope_vertices, envelope_lines = vertices, lines
+            if not section:
+                shift = _drawing_vertex_shift(vertices, matrix, contour, position)
+                if shift is not None:
+                    envelope_vertices, envelope_lines = _registered_vertices(vertices, lines, matrix, shift)
+            tasks = list(_overall_tasks(envelope_vertices, matrix, contour=contour, lines=envelope_lines))
+            silhouettes = tuple(_visible_silhouettes(view, matrix)) if section or (
+                contour is not None and len({task.direction for task in tasks}) < 2) else ()
+            if silhouettes and contour is not None:
+                for direction in (0, 1):
+                    if any(task.direction == direction for task in tasks):
+                        continue
+                    rails = _parallel_extent_rails((*envelope_lines, *silhouettes), contour, direction, matrix[12])
+                    if rails:
+                        value = (contour[direction+2]-contour[direction])/matrix[12]
+                        tasks.append(Task(rails, LINEAR, value, direction, projected=True, overall=True))
             if section:
                 model_axis = primary_axis(model)
                 depth_direction = max((0, 1), key=lambda i: abs(matrix[3*model_axis+i]))
                 datums = _section_datums(lines, depth_direction, matrix[12])
-                cut_lines = lines + list(_section_silhouettes(view, matrix))
+                cut_lines = [*lines, *silhouettes]
                 tasks.extend(_section_tasks(vertices, cut_lines, model, normal, matrix, shift, datums=datums))
                 plan = choose_section(model, model_axis)
                 if plan is not None and normal not in (model_axis, plan.along):
@@ -1408,32 +1541,49 @@ def add_dimensions(doc, model, frame, *, flat_model=None):
             tasks.extend(_aligned_width_tasks(lines, matrix))
         profiles = {id(task): _physical_profile_key(task, matrix, profile_shift)
                     for task in tasks if task.profile} if profile_shift is not None else {}
-        # If an edge is already dimensioned, omit parallel candidates at
-        # the same stations in this view as well.
-        covered_profile_spans = {_profile_interval(profile) for profile in profiles.values()
-                                 if profile is not None and profile in created_profiles}
+        axes = {} if flat else {id(task): axis for task in tasks
+                                if (axis := _overall_axis(task, matrix, model)) is not None}
         for task in tasks:
-            key = _key(task.kind, task.nominal)
-            local = (key, task.direction if task.kind == LINEAR else None)
-            geometry = _geometry_key(task, matrix, normal, view_scope)
-            if key in imported or local in created_in_view or geometry in created_geometry:
-                continue
-            profile = profiles.get(id(task))
-            if profile is not None and _profile_interval(profile) in covered_profile_spans:
-                continue
-            flat_center = ((box[0]+box[2])/2, (box[1]+box[3])/2) if flat and flange_profile is not None else None
-            position = _label(task, box, boxes, text, frame, at=flat_center)
-            if position is None:
-                continue
-            annotation = _create(doc, view, task, position, matrix)
-            if annotation is not None:
-                added += 1
-                if task.bore is not None:
-                    cut_diameters.append((task.bore, annotation))
-                created_in_view.add(local)
-                created_geometry.add(geometry)
-                if profile is not None:
-                    created_profiles.add(profile)
-                text.append(position)
-        get_value(doc, "ClearSelection2", True)
+            if id(task) in axes and (task.direction, _key(task.kind, task.nominal)) in imported_envelopes:
+                covered_axes.add(axes[id(task)])
+        plans.append((view, flat, box, matrix, normal, view_scope, tasks, imported, imported_envelopes,
+                      imported_spans, profiles, axes, set()))
+
+    # Reserve space for every view's envelope before placing any details.
+    for overall in (True, False):
+        for (view, flat, box, matrix, normal, scope, tasks, imported,
+             imported_envelopes, imported_spans, profiles, axes, created_in_view) in plans:
+            covered_profile_spans = {_profile_interval(profile) for profile in profiles.values()
+                                     if profile is not None and profile in created_profiles}
+            for task in tasks:
+                if task.overall != overall:
+                    continue
+                key = _key(task.kind, task.nominal)
+                local = (key, task.direction if task.kind == LINEAR else None)
+                axis = axes.get(id(task))
+                geometry = _geometry_key(task, matrix, normal, scope)
+                if (axis in covered_axes or local in created_in_view or geometry in created_geometry
+                        or (task.direction, key) in imported_envelopes
+                        or not overall and (key in imported or _matches_span(task, imported_spans))):
+                    continue
+                profile = profiles.get(id(task))
+                if profile is not None and _profile_interval(profile) in covered_profile_spans:
+                    continue
+                at = ((box[0]+box[2])/2, (box[1]+box[3])/2) if flat and flange_profile is not None else None
+                position = _label(task, box, boxes, text, frame, at=at)
+                if position is None:
+                    continue
+                annotation = _create(doc, view, task, position, matrix)
+                if annotation is not None:
+                    added += 1
+                    if task.bore is not None:
+                        cut_diameters.append((task.bore, annotation))
+                    if axis is not None:
+                        covered_axes.add(axis)
+                    created_in_view.add(local)
+                    created_geometry.add(geometry)
+                    if profile is not None:
+                        created_profiles.add(profile)
+                    text.append(position)
+    get_value(doc, "ClearSelection2", True)
     return added, cut_diameters, section_axes, hole_views

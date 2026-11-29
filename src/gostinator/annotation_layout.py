@@ -2,7 +2,7 @@
 from collections import defaultdict, namedtuple
 from dataclasses import dataclass, replace
 from itertools import chain, islice
-from math import cos, dist, hypot, isclose, isfinite, sin, tau
+from math import ceil, cos, dist, floor, hypot, isclose, isfinite, sin, tau
 from pathlib import Path
 from re import sub
 
@@ -94,8 +94,8 @@ def text_geometry(annotation, *, display_data=None):
     return text_extent(parts), orientation, tuple(text)
 
 
-def dimension_lines(annotation):
-    data = optional(annotation, "GetDisplayData")
+def dimension_lines(annotation, *, display_data=None):
+    data = display_data if display_data is not None else optional(annotation, "GetDisplayData")
     if data is None:
         return ()
     strokes = []
@@ -127,6 +127,12 @@ def _linear_span(item, *, display_data=None):
     if end-start <= CHAIN_TOLERANCE:
         return None
     return LinearSpan(axis, start, end, (first[across]+second[across])/2)
+
+
+def envelope_span(span, outline):
+    return span is not None and outline is not None and max(
+        abs(span.start-outline[span.axis]), abs(span.end-outline[span.axis+2])
+    ) <= CHAIN_TOLERANCE
 
 
 def _touching_chains(spans):
@@ -180,6 +186,50 @@ def geometry_outline(strokes, fallback):
         return fallback
     points = [point for line in strokes for point in line]
     return tuple(f(point[i] for point in points) for f in (min, max) for i in (0, 1))
+
+
+def symmetry_axes(strokes, scale):
+    """Return sheet-space axes supported by the visible projected contours."""
+    from .model_geometry import POSITION_TOLERANCE
+
+    bounds = geometry_outline(strokes, None)
+    if bounds is None:
+        return ()
+    spans = tuple(bounds[i+2]-bounds[i] for i in (0, 1))
+    tolerance = max(2*POSITION_TOLERANCE*scale, CHAIN_TOLERANCE)
+    if min(spans) <= 2*tolerance:
+        return ()
+    cell = max(max(spans)/32, 4*tolerance)
+    grid = defaultdict(set)
+    samples = set()
+
+    def grid_cell(point):
+        return tuple(floor(value/cell) for value in point)
+
+    for a, b in strokes:
+        steps = max(2, ceil(2*dist(a, b)/cell))
+        for step in range(steps+1):
+            point = tuple(start + (end-start)*step/steps for start, end in zip(a, b))
+            samples.add(point)
+            grid[grid_cell(point)].add((a, b))
+
+    def on_contour(point):
+        x, y = grid_cell(point)
+        return any(_distance_to_stroke(point, stroke) <= tolerance
+                   for i in (-1, 0, 1) for j in (-1, 0, 1)
+                   for stroke in grid.get((x+i, y+j), ()))
+
+    result = []
+    for normal in (0, 1):
+        middle = (bounds[normal] + bounds[normal+2])/2
+        if all(on_contour((2*middle-x, y) if normal == 0 else (x, 2*middle-y))
+               for x, y in samples):
+            along = 1-normal
+            # Extend the line a little past the contour in the view.
+            ends = (bounds[along]-.0015, bounds[along+2]+.0015)
+            result.append(tuple((middle, value, 0.) if normal == 0 else (value, middle, 0.)
+                                for value in ends))
+    return tuple(result)
 
 
 def intersects(a, b, clearance=0.):
@@ -854,7 +904,10 @@ def _spread_callouts(placed, occupied, outlines, edges, reserved, allowed):
     return moved
 
 
-def arrange_dimensions(doc, frame):
+def arrange_dimensions(doc, frame, *, model=None):
+    from .drawing_views import transform_of
+    from .model_geometry import POSITION_TOLERANCE, axis_of
+
     views = {get_value(view, "GetName2"): view for view in drawing_views(doc)}
     boxes = {name: get_value(view, "GetOutline")[:4] for name, view in views.items()}
     get_value(doc, "ViewZoomtofit2")
@@ -864,6 +917,8 @@ def arrange_dimensions(doc, frame):
                    for name, view in views.items() if get_value(view, "Type") != 2
                    and name not in flat_views}
     outlines = {name: geometry_outline(view_edges[name], box) for name, box in boxes.items()}
+    transforms = {name: transform_of(view) for name, view in views.items()
+                  if model is not None and name not in flat_views}
     reserved = list(format_zones(doc, frame))
     reserved.extend(zone for view in views.values() for zone in section_line_zones(view))
     for name, view in views.items():
@@ -897,12 +952,21 @@ def arrange_dimensions(doc, frame):
         vertical = kind == 2 and (item.kind == 12 or (angle is not None and abs(cos(angle)) < .7))
         key = (own_name, kind, round(family, 6), vertical, text) if isinstance(family, (int, float)) else None
         span = _linear_span(item, display_data=display_data)
+        overall = view_edges[own_name] and envelope_span(span, outlines[own_name])
         if key is not None and span is not None:
             key += (span.axis, round(span.start/CHAIN_TOLERANCE), round(span.end/CHAIN_TOLERANCE))
-        rows.append((own_name in flat_views, not driven, item.kind not in (5, 6),
+        if overall and own_name in transforms and isinstance(family, (int, float)):
+            world_axis = axis_of(transforms[own_name][span.axis:9:3])
+            if world_axis is not None and abs(family-model.spans[world_axis]) <= 2*POSITION_TOLERANCE:
+                # Imported dimensions can carry engineering intent. When
+                # present, keep those ahead of automatically driven copies.
+                key = ("overall", world_axis)
+        envelope_priority = bool(overall)
+        source_priority = driven if overall else not driven
+        rows.append((not envelope_priority, own_name in flat_views, source_priority, item.kind not in (5, 6),
                      item, content, angle, key, own_name, span))
-    rows.sort(key=lambda row: row[:3])
-    for _, _, _, item, box, angle, key, own_name, span in rows:
+    rows.sort(key=lambda row: row[:4])
+    for _, _, _, _, item, box, angle, key, own_name, span in rows:
         if key in seen:
             _hide(item.annotation)
             hidden += 1

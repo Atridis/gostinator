@@ -26,9 +26,10 @@ def test_batch_publishes_only_pairs_and_reports_file_progress(tmp_path, monkeypa
     def session():
         yield app
 
-    def generate(connected, part, selected_template, stage):
+    def generate(connected, part, selected_template, stage, *, sheet):
         assert connected is app
         assert selected_template == template
+        assert sheet == "A3"
         staging_dirs.append(stage)
         drawing = stage / (part.stem + ".SLDDRW")
         pdf = drawing.with_suffix(".pdf")
@@ -39,7 +40,7 @@ def test_batch_publishes_only_pairs_and_reports_file_progress(tmp_path, monkeypa
     monkeypatch.setattr(solidworks, "session", session)
     monkeypatch.setattr(solidworks, "drawing_template", lambda _: template)
     monkeypatch.setattr(solidworks, "convert_part", generate)
-    assert run_batch(source, target, on_progress=lambda *p: seen.append(p)) == 0
+    assert run_batch(source, target, on_progress=lambda *p: seen.append(p), sheet="A3") == 0
     assert seen == [(1, 2), (2, 2)]
     assert all(not folder.exists() for folder in staging_dirs)
     assert {p.name for p in target.iterdir()} == {
@@ -57,7 +58,7 @@ def test_missing_pdf_leaves_no_drawing_and_collision_preserves_file(tmp_path, mo
     def session():
         yield object()
 
-    def generate(app, part, template, stage):
+    def generate(app, part, template, stage, *, sheet):
         drawing = stage / "temporary.SLDDRW"
         drawing.write_bytes(b"drawing")
         return drawing, drawing.with_suffix(".pdf")

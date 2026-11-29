@@ -11,7 +11,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import tomllib
 
-from gostinator.cli import run_batch
+from gostinator.cli import SHEET_FORMATS, run_batch
 
 
 DIRECTORY_EDITS = {
@@ -61,6 +61,8 @@ class GostinatorWindow:
         self.status = tk.StringVar(value="Готово к запуску")
         self.parts = tk.StringVar(value=str(Path.cwd() / "in"))
         self.output = tk.StringVar(value=str(Path.cwd() / "out"))
+        self.auto_sheet = tk.BooleanVar(value=True)
+        self.sheet = tk.StringVar(value="")
 
         root.title(f"Gostinator-{project_version()}")
         root.minsize(610, 480)
@@ -83,21 +85,35 @@ class GostinatorWindow:
         content = ttk.Frame(root, padding=(25, 18))
         content.pack(expand=True, fill="both")
         content.columnconfigure(0, weight=1)
-        content.rowconfigure(5, weight=1)
+        content.rowconfigure(6, weight=1)
         self.directory_field(content, 0, "Папка моделей SolidWorks", self.parts)
         self.directory_field(content, 1, "Папка результатов", self.output)
 
+        formats = ttk.Frame(content)
+        formats.grid(row=2, sticky="ew", pady=(0, 12))
+        ttk.Label(formats, text="Формат листа").pack(side="left", padx=(0, 12))
+        self.auto_control = ttk.Checkbutton(formats, text="Авто", variable=self.auto_sheet,
+                                            command=self.toggle_auto_sheet)
+        self.auto_control.pack(side="left", padx=(0, 12))
+        self.format_controls = []
+        for size in SHEET_FORMATS:
+            control = ttk.Checkbutton(formats, text=size, variable=self.sheet, onvalue=size, offvalue="",
+                                      command=lambda size=size: self.sheet.set(size))
+            control.pack(side="left", padx=(0, 8))
+            self.format_controls.append(control)
+        self.update_format_controls()
+
         actions = ttk.Frame(content)
-        actions.grid(row=2, sticky="ew", pady=(1, 12))
+        actions.grid(row=3, sticky="ew", pady=(1, 12))
         self.run_button = ttk.Button(actions, text="Создать чертежи", style="Run.TButton", command=self.start)
         self.run_button.pack(side="left")
 
         self.progress = ttk.Progressbar(content, mode="determinate", maximum=1)
-        self.progress.grid(row=3, sticky="ew")
-        ttk.Label(content, textvariable=self.status, style="Status.TLabel").grid(row=4, sticky="w", pady=(4, 11))
+        self.progress.grid(row=4, sticky="ew")
+        ttk.Label(content, textvariable=self.status, style="Status.TLabel").grid(row=5, sticky="w", pady=(4, 11))
 
         log_frame = ttk.LabelFrame(content, text="Журнал", padding=(8, 5))
-        log_frame.grid(row=5, sticky="nsew")
+        log_frame.grid(row=6, sticky="nsew")
         scrollbar = ttk.Scrollbar(log_frame)
         scrollbar.pack(side="right", fill="y")
         self.log = tk.Text(log_frame, wrap="word", state="disabled", height=8, borderwidth=0,
@@ -151,6 +167,15 @@ class GostinatorWindow:
         button = ttk.Button(frame, text="Обзор…", command=browse)
         button.grid(row=1, column=1, padx=(8, 0))
 
+    def update_format_controls(self):
+        self.auto_control.state(["disabled" if self.running else "!disabled"])
+        for control in self.format_controls:
+            control.state(["disabled" if self.running or self.auto_sheet.get() else "!disabled"])
+
+    def toggle_auto_sheet(self):
+        self.sheet.set("" if self.auto_sheet.get() else "A4")
+        self.update_format_controls()
+
     def start(self):
         if self.running:
             return
@@ -165,13 +190,15 @@ class GostinatorWindow:
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
         self.run_button.state(["disabled"])
-        Thread(target=self.convert, args=(Path(parts), Path(output))).start()
+        self.update_format_controls()
+        sheet = "auto" if self.auto_sheet.get() else self.sheet.get()
+        Thread(target=self.convert, args=(Path(parts), Path(output), sheet)).start()
 
-    def convert(self, parts, output):
+    def convert(self, parts, output, sheet):
         stream = LogStream(self.events)
         with redirect_stdout(stream), redirect_stderr(stream):
             try:
-                result = run_batch(parts, output, on_progress=self.update_progress)
+                result = run_batch(parts, output, on_progress=self.update_progress, sheet=sheet)
             except Exception as exc:
                 result = 2
                 print(f"[ERROR] {exc}")
@@ -198,6 +225,7 @@ class GostinatorWindow:
             elif event == "done":
                 self.running = False
                 self.run_button.state(["!disabled"])
+                self.update_format_controls()
                 self.status.set("Готово" if payload == 0 else "Есть ошибки. Подробности в журнале.")
         self.root.after(60, self.poll)
 

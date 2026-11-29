@@ -7,7 +7,7 @@ from pathlib import Path
 from pythoncom import com_error
 
 from .model_geometry import choose_section, needs_reverse, perpendicular_flange_profile, primary_axis
-from .solidworks import get_value
+from .solidworks import as_dispatch, get_value
 
 
 @dataclass(frozen=True)
@@ -31,6 +31,7 @@ PAPERS = (
     Paper("A1", .841, .594, 10),
     Paper("A0", 1.189, .841, 11),
 )
+A5 = Paper("A5", .210, .148, 12)  # swDwgPapersUserDefined
 SCALES = (1., .5, .4, .25, .2, .1, .05, .025)
 VIEW_AXES = ((2, 1), (0, 2), (0, 1))
 EDGE_LANE = .014
@@ -96,6 +97,13 @@ def view_slots(model, first_angle, flat):
     if needs_reverse(model, axis):
         return (ViewSlot(axis, 1, 0, 0), ViewSlot(side, side_sign, 1, 0),
                 ViewSlot(axis, -1, 2, 0))
+    if axis in model.prism_axes:
+        # The face view shows the profile in full, the second gives the
+        # extrusion depth. The remaining side repeats those dimensions.
+        top = int(first_angle)
+        horizontal, vertical = VIEW_AXES[axis]
+        return (ViewSlot(axis, 1, 0, top),
+                ViewSlot(vertical, 1, 0, 1-top, turn=VIEW_AXES[vertical][0] != horizontal))
     return (ViewSlot(axis, 1, 0, 1), ViewSlot(side, side_sign, 1, 1),
             ViewSlot(other, -1 if other == 0 else 1, 0, 0))
 
@@ -133,12 +141,16 @@ def pack(paper, scale, slots, extents, gap):
     return None
 
 
-def choose_layout(model, first_angle, flat, *, papers=PAPERS):
+def choose_layout(model, first_angle, flat, *, papers=PAPERS, fixed=False):
     slots = view_slots(model, first_angle, flat)
-    extents = []
-    for slot in slots:
-        axes = VIEW_AXES[slot.axis]
-        extents.append(tuple(model.spans[coordinate] for coordinate in (axes[::-1] if slot.turn else axes)))
+    def projected_extents(views):
+        extents = []
+        for slot in views:
+            axes = VIEW_AXES[slot.axis]
+            extents.append(tuple(model.spans[axis] for axis in (axes[::-1] if slot.turn else axes)))
+        return extents
+
+    extents = projected_extents(slots)
     if flat:
         # The flat blank can grow in the bend direction; check its actual
         # outline after inserting it and before placing any dimensions.
@@ -149,12 +161,28 @@ def choose_layout(model, first_angle, flat, *, papers=PAPERS):
             extents[-1] = (extents[-1][0] * 1.15, extents[-1][1] * 1.15)
     gap = .024 + min(.025, len(model.bores) * .00055)
     choices = [(paper, scale) for paper in papers
-               for scale in ((4., 2., 1.) if paper.name == "A4" else (1.,))]
+               for scale in ((4., 2., 1.) if fixed or paper.name == "A4" else (1.,))]
+    # A simple part can still be read comfortably at 1:2. Keep the
+    # smaller format when the two projections and their labels fit.
+    simple = model.prism_axes and len(slots) == 2 and all(slot.role == "ordinary" for slot in slots)
+    if simple:
+        a4 = next((paper for paper in papers if paper.name == "A4"), None)
+        if a4 is not None:
+            choices.insert(3, (a4, .5))
     choices.extend((paper, scale) for scale in SCALES[1:] for paper in papers)
     for paper, scale in choices:
-        positions = pack(paper, scale, slots, extents, gap)
-        if positions is not None:
-            return Layout(paper, scale, positions, slots)
+        candidates = [(slots, extents)]
+        if simple and paper.width > paper.height:
+            main = slots[0].axis
+            side, vertical = VIEW_AXES[main]
+            column = int(first_angle)
+            beside = (ViewSlot(main, 1, column, 0),
+                      ViewSlot(side, 1, 1-column, 0, turn=VIEW_AXES[side][1] != vertical))
+            candidates.insert(0, (beside, projected_extents(beside)))
+        for candidate, dimensions in candidates:
+            positions = pack(paper, scale, candidate, dimensions, gap)
+            if positions is not None:
+                return Layout(paper, scale, positions, candidate)
     raise RuntimeError("Модель и размерные поля не помещаются на доступные листы")
 
 
@@ -187,7 +215,7 @@ def _format_paths(app):
 def installed_formats(app):
     folders = _format_paths(app)
     result = {}
-    for paper in PAPERS:
+    for paper in (*PAPERS, A5):
         filename = f"{paper.name.lower()} - gost_sh1.slddrt"
         for folder in folders:
             path = folder / filename
@@ -202,12 +230,80 @@ def _ratio(scale):
     return float(ratio.numerator), float(ratio.denominator)
 
 
-def configure_sheet(doc, layout, format_file, first_angle):
+def _fit_a4_format_to_a5(doc, sheet):
+    # Keep the first-sheet title block and the upper designation cell at
+    # their original sizes. Only the frame between them becomes shorter.
+    a4 = PAPERS[0]
+    bottom = a4.drawable[1]
+    top_band = .025
+    original_top = a4.height - top_band
+    new_top = A5.height - top_band
+
+    def resize(y):
+        if y <= bottom:
+            return y
+        if y >= original_top:
+            return y + A5.height - a4.height
+        return bottom + (y-bottom) * (new_top-bottom) / (original_top-bottom)
+
+    get_value(doc, "EditTemplate")
+    try:
+        sketch = get_value(sheet, "GetTemplateSketch")
+        manager = get_value(doc, "SketchManager")
+        selection = get_value(get_value(doc, "SelectionManager"), "CreateSelectData")
+        get_value(doc, "ClearSelection2", True)
+        replacements = []
+        for raw in get_value(sketch, "GetSketchSegments") or ():
+            segment = as_dispatch(raw)
+            if get_value(segment, "GetType") != 0:
+                continue
+            points = [get_value(segment, method) for method in ("GetStartPoint2", "GetEndPoint2")]
+            ends = [tuple(get_value(point, axis) for axis in ("X", "Y", "Z")) for point in points]
+            if max(point[1] for point in ends) <= bottom + 1e-7:
+                continue
+            style = tuple(get_value(segment, name) for name in ("Color", "Style", "Width"))
+            replacements.append(([(x, resize(y), z) for x, y, z in ends], style))
+            if not get_value(segment, "Select4", True, selection):
+                raise RuntimeError("SolidWorks не выбрал линию рамки A4")
+        extension = get_value(doc, "Extension")
+        if not replacements or not get_value(extension, "DeleteSelection2", 0):
+            raise RuntimeError("SolidWorks не заменил линии рамки A4")
+        get_value(doc, "ClearSelection2", True)
+        manager.AddToDB = True
+        try:
+            for (a, b), (color, style, width) in replacements:
+                line = get_value(manager, "CreateLine", *a, *b)
+                if line is None:
+                    raise RuntimeError("SolidWorks не создал линию рамки A5")
+                line.Color, line.Style, line.Width = color, style, width
+        finally:
+            manager.AddToDB = False
+        for raw in get_value(get_value(doc, "GetFirstView"), "GetNotes") or ():
+            note = as_dispatch(raw)
+            annotation = get_value(note, "GetAnnotation")
+            position = get_value(annotation, "GetPosition")
+            if position and position[1] > bottom + 1e-7:
+                x, y, z = position
+                get_value(annotation, "SetPosition2", x, resize(y), z)
+            if str(get_value(note, "GetText")).strip() in ("Формат А4", "Формат A4"):
+                get_value(note, "SetText", "Формат A5")
+    finally:
+        get_value(doc, "EditSheet")
+    if not get_value(sheet, "SetSize", A5.sw_code, A5.width, A5.height):
+        raise RuntimeError("SolidWorks не применил размер A5")
+    from .title_block import _sheet_lines
+
+    if not any(all(abs(point[1] - A5.drawable[3]) < .00025 for point in ends)
+               and abs(ends[1][0]-ends[0][0]) >= A5.width - .026 for ends in _sheet_lines(sheet)):
+        raise RuntimeError("Верхняя линия рамки A5 отсутствует")
+
+
+def configure_sheet(doc, layout, format_file, first_angle, *, resize_a4=False):
     sheet = get_value(doc, "GetCurrentSheet")
     scale1, scale2 = _ratio(layout.scale)
     paper = layout.paper
     original = get_value(sheet, "GetProperties2")
-    if max(abs(original[5]-paper.width), abs(original[6]-paper.height)) <= .0005:
+    if not resize_a4 and max(abs(original[5]-paper.width), abs(original[6]-paper.height)) <= .0005:
         sketch = get_value(sheet, "GetTemplateSketch")
         if sketch is not None and get_value(sketch, "GetSketchSegments"):
             sheet.SheetFormatVisible = True
@@ -216,12 +312,15 @@ def configure_sheet(doc, layout, format_file, first_angle):
                 if abs(current[2]/current[3] - layout.scale) > 1e-6:
                     raise RuntimeError("SolidWorks не применил масштаб существующего листа")
             return
-    if not get_value(doc, "SetupSheet5", get_value(sheet, "GetName"), paper.sw_code, 12,
-                     scale1, scale2, first_angle, str(format_file), paper.width, paper.height,
+    source_paper = PAPERS[0] if resize_a4 else paper
+    if not get_value(doc, "SetupSheet5", get_value(sheet, "GetName"), source_paper.sw_code, 12,
+                     scale1, scale2, first_angle, str(format_file), source_paper.width, source_paper.height,
                      "", False):
         raise RuntimeError(f"SolidWorks не применил формат листа {paper.name}")
     sheet = get_value(doc, "GetCurrentSheet")
     sheet.SheetFormatVisible = True
+    if resize_a4:
+        _fit_a4_format_to_a5(doc, sheet)
     get_value(doc, "EditRebuild3")
     props = get_value(sheet, "GetProperties2")
     if max(abs(props[5]-paper.width), abs(props[6]-paper.height)) > .0005:

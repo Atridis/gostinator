@@ -13,7 +13,26 @@ from gostinator.annotation_layout import (
 from gostinator.drawing_views import Frame
 from gostinator.title_block import _linked_notes, form_cells
 from gostinator.model_geometry import Bore, Model
-from gostinator.sheet_layout import Layout, PAPERS, choose_layout, configure_sheet
+from gostinator.sheet_layout import A5, Layout, PAPERS, choose_layout, configure_sheet
+
+
+def test_prism_uses_two_projections_and_a4_before_larger_sheets():
+    cube = Model((0., 0., 0., .100, .100, .100), (), False, prism_axes=(0, 1, 2))
+    auto = choose_layout(cube, True, False)
+    assert auto.paper == PAPERS[0] and auto.scale == .5
+    assert len(auto.slots) == 2 and len({slot.axis for slot in auto.slots}) == 2
+
+    manual = choose_layout(cube, True, False, papers=(A5,), fixed=True)
+    assert manual.paper == A5 and manual.scale == .5
+    assert len({slot.column for slot in manual.slots}) == 2
+
+
+def test_symmetry_requires_matching_visible_details():
+    box = ((0., 0.), (.06, 0.), (.06, .04), (0., .04))
+    outline = tuple(zip(box, (*box[1:], box[0])))
+    assert len(annotation_layout.symmetry_axes(outline, 1.)) == 2
+    assert len(annotation_layout.symmetry_axes((*outline, ((.01, .02), (.02, .02))), 1.)) == 1
+    assert not annotation_layout.symmetry_axes((*outline, ((.01, .01), (.02, .01))), 1.)
 
 
 def test_large_opposed_views_use_a_larger_sheet_before_shrinking():
